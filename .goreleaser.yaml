@@ -29,6 +29,24 @@ builds:
       - -trimpath
     ldflags:
       - -s -w -X main.version={{ .Version }}
+  # The rotating SOCKS5 proxy daemon that turns test results into a usable
+  # proxy server; ships in the same archives next to the tester.
+  - id: v2pingo-serve
+    main: ./cmd/v2pingo-serve
+    binary: v2pingo-serve
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - windows
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
 
 archives:
   - id: v2pingo
