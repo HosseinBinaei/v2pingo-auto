@@ -88,3 +88,29 @@ func TestRunBatches_ResumeSkipsCompleted(t *testing.T) {
 		t.Fatalf("expected resumed run to test 0 configs, got %d", second)
 	}
 }
+
+// A run with no healthy configs must leave no results files at all, so the
+// serve proxy never picks up an empty JSONL as a fresh pool.
+func TestRunBatches_NoSavableResultsWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	resultsFile := filepath.Join(dir, "results.md")
+
+	rawLinks := []string{
+		"vless://12345678-1234-1234-1234-123456789012@192.0.2.1:443?security=none#n1",
+	}
+	if err := runner.RunBatches(context.Background(), rawLinks, runner.BatchConfig{
+		TargetURL:   "http://127.0.0.1:9/",
+		Concurrency: 1,
+		Timeout:     2 * time.Second,
+		BatchSize:   10,
+		ResultsFile: resultsFile,
+	}, func(res types.TestResult) {}); err != nil {
+		t.Fatalf("RunBatches returned error: %v", err)
+	}
+	if _, err := os.Stat(resultsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected no .md results file, got %v", err)
+	}
+	if _, err := os.Stat(strings.TrimSuffix(resultsFile, ".md") + ".jsonl"); !os.IsNotExist(err) {
+		t.Fatalf("expected no .jsonl results file, got %v", err)
+	}
+}

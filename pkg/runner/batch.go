@@ -90,6 +90,10 @@ func RunBatches(ctx context.Context, rawLinks []string, cfg BatchConfig, onResul
 		return nil
 	}
 
+	// The JSONL twin of the results file carries each healthy node's measured
+	// latency, so the serve proxy can rank the fastest nodes without re-testing.
+	jsonlFile := strings.TrimSuffix(resultsFile, filepath.Ext(resultsFile)) + ".jsonl"
+
 	seen := make(map[string]bool)
 	nextIndex := 1
 
@@ -116,9 +120,17 @@ func RunBatches(ctx context.Context, rawLinks []string, cfg BatchConfig, onResul
 
 		if len(configs) > 0 {
 			var batchLinks []string
+			var batchEntries []reporter.ResultEntry
 			tester.RunPool(ctx, configs, cfg.TargetURL, cfg.Concurrency, cfg.Timeout, func(res types.TestResult) {
 				if reporter.IsSavable(res) {
 					batchLinks = append(batchLinks, res.Config.RawLink)
+					batchEntries = append(batchEntries, reporter.ResultEntry{
+						Link:      res.Config.RawLink,
+						Protocol:  res.Config.Protocol,
+						Host:      res.Config.Host,
+						Port:      res.Config.Port,
+						LatencyMs: res.Latency.Milliseconds(),
+					})
 				}
 				if onResult != nil {
 					onResult(res)
@@ -126,6 +138,9 @@ func RunBatches(ctx context.Context, rawLinks []string, cfg BatchConfig, onResul
 			})
 			configs = nil
 			if err := reporter.AppendLinks(resultsFile, batchLinks); err != nil {
+				return err
+			}
+			if err := reporter.AppendJSONL(jsonlFile, batchEntries); err != nil {
 				return err
 			}
 		}

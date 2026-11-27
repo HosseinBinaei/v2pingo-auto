@@ -1,6 +1,7 @@
 package reporter
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -37,6 +38,43 @@ func NewReporter(totalConfigs int, verbose bool) *Reporter {
 // mirroring the architecture rule: successful HTTP 2xx with a raw link.
 func IsSavable(res types.TestResult) bool {
 	return res.Success && res.StatusCode >= 200 && res.StatusCode < 300 && res.Config.RawLink != ""
+}
+
+// ResultEntry is one healthy configuration as stored in the JSONL results
+// file: everything the rotating proxy service needs to rank nodes by their
+// measured latency and rebuild them without re-testing.
+type ResultEntry struct {
+	Link      string `json:"link"`
+	Protocol  string `json:"protocol"`
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+	LatencyMs int64  `json:"latency_ms"`
+}
+
+// AppendJSONL appends result entries to a JSONL file (one JSON object per
+// line), creating the parent directory on demand. It mirrors AppendLinks:
+// each completed batch flushes only its own healthy entries.
+func AppendJSONL(filename string, entries []ResultEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if dir := filepath.Dir(filename); dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("failed to create results directory: %w", err)
+		}
+	}
+	f, err := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open results file %s: %w", filename, err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	for _, e := range entries {
+		if err := enc.Encode(e); err != nil {
+			return fmt.Errorf("failed to append results to file %s: %w", filename, err)
+		}
+	}
+	return nil
 }
 
 // AppendLinks appends raw proxy links to the results file, creating the
