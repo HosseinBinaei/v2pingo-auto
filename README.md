@@ -29,6 +29,7 @@ concurrency and timeout controls.
 - [CLI Options](#cli-options)
 - [Choosing Workers & Timeout (Tuning)](#choosing-workers--timeout-tuning)
 - [Terminal UI (TUI)](#terminal-ui-tui)
+- [Rotating Proxy Server (`v2pingo-serve`)](#rotating-proxy-server-v2pingo-serve)
 - [Batch Size, Batched Runs & Resume](#batch-size-batched-runs--resume)
 - [Output Examples](#output-examples)
 - [Running Tests](#running-tests)
@@ -556,6 +557,57 @@ Force non-interactive CLI mode (CI, scripts, piping) with:
 ./v2pingo -tui=false
 ./v2pingo -tui=false -paste=false -cache=false -c 20
 ```
+
+---
+
+## Rotating Proxy Server (`v2pingo-serve`)
+
+`v2pingo-serve` turns the test results into a personal proxy server: a SOCKS5
+listener with mandatory username/password authentication that forwards every
+client connection through one of the fastest healthy configurations and
+rotates to the next one every minute.
+
+- **Ranking by latency:** every run also writes `results/results_*.jsonl` next
+  to the `.md` file, carrying each healthy node's measured latency. The server
+  reads the newest one, so it never has to re-test anything.
+- **Rotation:** the `-top` fastest nodes (default `10`) are kept alive
+  in-process — no extra client-facing ports — and the active one changes every
+  `-rotate` interval (default `60s`).
+- **Instant failover:** a node whose dial fails is marked bad and skipped
+  until the next pool refresh; the connection is transparently retried on the
+  next node.
+- **Live results:** the server watches the results directory, so a fresh test
+  run refreshes the pool as soon as its file appears and grows.
+- **Credentials:** generated once on first start (strong random user and
+  password) and stored in `serve-auth.txt` (mode `0600`); override with
+  `-user` / `-pass`. Clients that do not offer username/password
+  authentication are rejected.
+
+### Server deployment (Ubuntu, systemd)
+
+```bash
+# install the units (their paths point at ~/v2pingo-auto)
+sudo cp deploy/v2pingo-serve.service deploy/v2pingo-test.service deploy/v2pingo-test.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now v2pingo-serve.service
+sudo systemctl enable --now v2pingo-test.timer
+
+# run the first test now instead of waiting for the timer
+sudo systemctl start v2pingo-test.service
+
+# the generated credentials
+cat ~/v2pingo-auto/serve-auth.txt
+journalctl -u v2pingo-serve -f
+```
+
+The test timer runs `v2pingo -tui=false -cache=false -paste=false`, which is
+fully non-interactive and always refreshes the subscription sources; the
+service runs `v2pingo-serve` with its defaults (port `1080`, top `10`, rotate
+`60s`).
+
+Open the listener port (TCP `1080` by default) in your cloud firewall — on AWS
+that is the instance's Security Group — and point any SOCKS5 client at
+`<server-ip>:1080` with the generated username and password.
 
 ---
 
