@@ -35,12 +35,11 @@ func CreateBoxContext(ctx context.Context) context.Context {
 	)
 }
 
-func TestProxy(ctx context.Context, cfg types.ProxyConfig, targetURL string, timeout time.Duration) types.TestResult {
-	tCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	boxCtx := CreateBoxContext(ctx)
-
+// StartNode builds and starts a long-lived in-process box for one parsed node
+// and returns its dialer plus a cleanup func that closes the box. The test
+// pool uses it for one-shot end-to-end tests; the serve proxy keeps the
+// returned dialer alive to dial many client connections through the node.
+func StartNode(cfg types.ProxyConfig) (N.Dialer, func(), error) {
 	boxOptions := option.Options{
 		Log: &option.LogOptions{
 			Disabled: true,
@@ -56,27 +55,29 @@ func TestProxy(ctx context.Context, cfg types.ProxyConfig, targetURL string, tim
 	}
 
 	b, err := box.New(box.Options{
-		Context: boxCtx,
+		Context: CreateBoxContext(context.Background()),
 		Options: boxOptions,
 	})
 	if err != nil {
-		return types.TestResult{
-			Config:  cfg,
-			Success: false,
-			Error:   err,
-		}
+		return nil, nil, err
 	}
-
 	if err := b.Start(); err != nil {
-		return types.TestResult{
-			Config:  cfg,
-			Success: false,
-			Error:   err,
-		}
+		_ = b.Close()
+		return nil, nil, err
 	}
-	defer b.Close()
-
 	dialer, err := resolveDialer(b, cfg)
+	if err != nil {
+		_ = b.Close()
+		return nil, nil, err
+	}
+	return dialer, func() { _ = b.Close() }, nil
+}
+
+func TestProxy(ctx context.Context, cfg types.ProxyConfig, targetURL string, timeout time.Duration) types.TestResult {
+	tCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dialer, closeBox, err := StartNode(cfg)
 	if err != nil {
 		return types.TestResult{
 			Config:  cfg,
@@ -84,6 +85,7 @@ func TestProxy(ctx context.Context, cfg types.ProxyConfig, targetURL string, tim
 			Error:   err,
 		}
 	}
+	defer closeBox()
 
 	transport := &http.Transport{
 		DialContext: func(dc context.Context, network, addr string) (net.Conn, error) {
