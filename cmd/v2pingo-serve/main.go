@@ -1,0 +1,45 @@
+// Command v2pingo-serve serves the healthy v2pingo results as a personal
+// SOCKS5 proxy: mandatory username/password authentication, rotation over the
+// fastest measured nodes, instant failover when a node dies.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"v2pingo/pkg/serve"
+)
+
+func main() {
+	portFlag := flag.Int("port", 1080, "TCP port of the SOCKS5 listener")
+	userFlag := flag.String("user", "", "SOCKS5 username (empty: from -auth-file or generated)")
+	passFlag := flag.String("pass", "", "SOCKS5 password (empty: from -auth-file or generated)")
+	authFileFlag := flag.String("auth-file", "serve-auth.txt", "File that stores the user:pass credentials (created on first start, mode 0600)")
+	resultsDirFlag := flag.String("results-dir", "results", "Directory with the results_*.jsonl files written by v2pingo runs")
+	topFlag := flag.Int("top", 10, "How many of the fastest measured nodes stay live in the rotation")
+	rotateFlag := flag.Duration("rotate", time.Minute, "How long one node stays active before rotating to the next")
+	timeoutFlag := flag.Duration("timeout", 15*time.Second, "Per-attempt timeout for dialing through a node")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := serve.Run(ctx, serve.Options{
+		Port:        *portFlag,
+		AuthFile:    *authFileFlag,
+		User:        *userFlag,
+		Password:    *passFlag,
+		ResultsDir:  *resultsDirFlag,
+		Top:         *topFlag,
+		Rotate:      *rotateFlag,
+		DialTimeout: *timeoutFlag,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
