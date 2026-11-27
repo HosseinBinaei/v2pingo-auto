@@ -20,6 +20,9 @@ cmd/v2pingo/*.checkpoint
 # Fetched subscription sources
 cache/
 
+# Generated SOCKS credentials of v2pingo-serve
+serve-auth.txt
+
 # Editor / IDE
 .vscode/
 .idea/

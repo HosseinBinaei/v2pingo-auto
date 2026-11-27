@@ -1,0 +1,11 @@
+# Runs v2pingo-test.service every 6 hours (00:00, 06:00, 12:00, 18:00) and
+# catches up after downtime (Persistent=true).
+[Unit]
+Description=Schedule v2pingo test runs every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,17 @@
+# The rotating SOCKS5 proxy: mandatory username/password auth on port 1080,
+# one of the fastest healthy configs active, rotating every 60 seconds.
+# Credentials are generated on first start into serve-auth.txt.
+[Unit]
+Description=v2pingo rotating SOCKS5 proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/v2pingo-auto
+ExecStart=/home/ubuntu/v2pingo-auto/v2pingo-serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
