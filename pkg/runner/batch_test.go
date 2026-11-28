@@ -31,7 +31,7 @@ func TestRunBatches_PartitionsAndAppends(t *testing.T) {
 
 	var got int
 	err := runner.RunBatches(context.Background(), rawLinks, runner.BatchConfig{
-		TargetURL:      "http://127.0.0.1:9/",
+		TargetURLs:     []string{"http://127.0.0.1:9/"},
 		Concurrency:    2,
 		Timeout:        3 * time.Second,
 		BatchSize:      2,
@@ -69,7 +69,7 @@ func TestRunBatches_ResumeSkipsCompleted(t *testing.T) {
 	}
 
 	cfg := runner.BatchConfig{
-		TargetURL:      "http://127.0.0.1:9/",
+		TargetURLs:     []string{"http://127.0.0.1:9/"},
 		Concurrency:    2,
 		Timeout:        3 * time.Second,
 		BatchSize:      2,
@@ -99,7 +99,7 @@ func TestRunBatches_NoSavableResultsWritesNothing(t *testing.T) {
 		"vless://12345678-1234-1234-1234-123456789012@192.0.2.1:443?security=none#n1",
 	}
 	if err := runner.RunBatches(context.Background(), rawLinks, runner.BatchConfig{
-		TargetURL:   "http://127.0.0.1:9/",
+		TargetURLs:  []string{"http://127.0.0.1:9/"},
 		Concurrency: 1,
 		Timeout:     2 * time.Second,
 		BatchSize:   10,

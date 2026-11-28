@@ -13,6 +13,20 @@ import (
 	"v2pingo/pkg/types"
 )
 
+// ResultEntry is one healthy configuration as stored in the JSONL results
+// file: everything the rotating proxy service needs to rank nodes by their
+// measured latency and speed and rebuild them without re-testing.
+type ResultEntry struct {
+	Link      string `json:"link"`
+	Protocol  string `json:"protocol"`
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+	LatencyMs int64  `json:"latency_ms"`
+	// SpeedKbps is the slowest verification site's measured speed; zero when
+	// the run predates the multi-site speed measurement.
+	SpeedKbps int64 `json:"speed_kbps"`
+}
+
 type Reporter struct {
 	mu                   sync.Mutex
 	totalConfigs         int
@@ -38,17 +52,6 @@ func NewReporter(totalConfigs int, verbose bool) *Reporter {
 // mirroring the architecture rule: successful HTTP 2xx with a raw link.
 func IsSavable(res types.TestResult) bool {
 	return res.Success && res.StatusCode >= 200 && res.StatusCode < 300 && res.Config.RawLink != ""
-}
-
-// ResultEntry is one healthy configuration as stored in the JSONL results
-// file: everything the rotating proxy service needs to rank nodes by their
-// measured latency and rebuild them without re-testing.
-type ResultEntry struct {
-	Link      string `json:"link"`
-	Protocol  string `json:"protocol"`
-	Host      string `json:"host"`
-	Port      uint16 `json:"port"`
-	LatencyMs int64  `json:"latency_ms"`
 }
 
 // AppendJSONL appends result entries to a JSONL file (one JSON object per
@@ -120,13 +123,17 @@ func (r *Reporter) Record(res types.TestResult) {
 		}
 		if r.out != nil {
 			r.clearProgressLine()
-			fmt.Fprintf(r.out, "[✓ SUCCESS] [#%d] [%s] %s - %v (HTTP %d)\n",
+			line := fmt.Sprintf("[✓ SUCCESS] [#%d] [%s] %s - %v (HTTP %d)",
 				res.Config.Index,
 				res.Config.Protocol,
 				res.Config.Target(),
 				res.Latency,
 				res.StatusCode,
 			)
+			if res.SpeedKbps > 0 {
+				line += fmt.Sprintf(" @ %s", humanSpeed(res.SpeedKbps))
+			}
+			fmt.Fprintln(r.out, line)
 		}
 	} else {
 		r.failCount++
@@ -244,4 +251,12 @@ func formatDuration(d time.Duration) string {
 		return fmt.Sprintf("%dm %ds", m, s)
 	}
 	return fmt.Sprintf("%ds", int(d.Round(time.Second).Seconds()))
+}
+
+// humanSpeed renders a KB/s figure for the live result line.
+func humanSpeed(kbps int64) string {
+	if kbps >= 1024 {
+		return fmt.Sprintf("%.1fMB/s", float64(kbps)/1024)
+	}
+	return fmt.Sprintf("%dKB/s", kbps)
 }

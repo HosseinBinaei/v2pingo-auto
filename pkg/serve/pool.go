@@ -32,14 +32,19 @@ type Node struct {
 	bad     bool   // failed since the last pool refresh; skipped until then
 }
 
-// SelectEntries sorts entries by measured latency ascending and returns at
-// most the top ones — the rotation candidates. A top of 0 or less caps
-// nothing. ponytail: the ranking comes from the last test run and goes stale
-// until the next one; upgrade path is a cheap periodic re-probe of the pool.
+// SelectEntries ranks entries by measured speed descending (the slowest
+// verification site's speed, from the multi-site test) with latency as the
+// tie-breaker, and returns at most the top ones — the rotation candidates. A
+// top of 0 or less caps nothing. ponytail: the ranking comes from the last
+// test run and goes stale until the next one; upgrade path is a cheap
+// periodic re-probe of the pool.
 func SelectEntries(entries []reporter.ResultEntry, top int) []reporter.ResultEntry {
 	sorted := make([]reporter.ResultEntry, len(entries))
 	copy(sorted, entries)
 	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].SpeedKbps != sorted[j].SpeedKbps {
+			return sorted[i].SpeedKbps > sorted[j].SpeedKbps
+		}
 		return sorted[i].LatencyMs < sorted[j].LatencyMs
 	})
 	if top > 0 && len(sorted) > top {

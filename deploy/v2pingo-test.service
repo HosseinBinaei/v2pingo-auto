@@ -12,8 +12,9 @@ User=ubuntu
 WorkingDirectory=/home/ubuntu/v2pingo
 # Fully non-interactive: -cache=false always refreshes the sources instead of
 # silently retesting the cached copies, -paste=false keeps results local.
-# The test target is instagram.com so the node pool is ranked by real
-# Instagram performance, and 100 workers keep the run short.
-ExecStart=/home/ubuntu/v2pingo/v2pingo -tui=false -cache=false -paste=false -url https://www.instagram.com/ -c 100
+# Without -url the built-in three-site acceptance check runs (instagram,
+# youtube, google: real delay + a 2MB download window per site); a node is
+# accepted only when all three work, and 100 workers keep the run short.
+ExecStart=/home/ubuntu/v2pingo/v2pingo -tui=false -cache=false -paste=false -c 100
 # A full run over thousands of configs can take far longer than the default.
 TimeoutStartSec=4h

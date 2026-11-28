@@ -18,10 +18,24 @@ import (
 	"v2pingo/pkg/types"
 )
 
-// DefaultTargetURL is the end-to-end verification target used unless the -url
-// flag overrides it: a plain HTTPS GET against it must succeed for a proxy
-// config to count as healthy.
-const DefaultTargetURL = "https://cloudflare.com"
+// defaultTargets are the built-in verification targets every run checks: a
+// node is accepted only when instagram.com, youtube.com AND google.com all
+// answer and stream their page — proving the node really works for the big
+// filtered services, not just for any single URL. Override with -url.
+var defaultTargets = []string{
+	"https://www.instagram.com/",
+	"https://www.youtube.com/",
+	"https://www.google.com/",
+}
+
+// DefaultTargets returns the built-in verification targets.
+func DefaultTargets() []string {
+	return append([]string(nil), defaultTargets...)
+}
+
+// speedTestBytes caps how much of a target's body is streamed for the per-site
+// speed measurement: a real 2 MB download window, ending early on EOF.
+const speedTestBytes = 2 * 1024 * 1024
 
 func CreateBoxContext(ctx context.Context) context.Context {
 	return box.Context(
@@ -73,10 +87,19 @@ func StartNode(cfg types.ProxyConfig) (N.Dialer, func(), error) {
 	return dialer, func() { _ = b.Close() }, nil
 }
 
+// TestProxy verifies a single target URL: the one-site variant of
+// VerifyTargets.
 func TestProxy(ctx context.Context, cfg types.ProxyConfig, targetURL string, timeout time.Duration) types.TestResult {
-	tCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	return VerifyTargets(ctx, cfg, []string{targetURL}, timeout)
+}
 
+// VerifyTargets runs the multi-site acceptance check: EVERY target must
+// answer with a non-error status and stream its page (up to the 2 MB speed
+// window) within the timeout. Real delay is the time to each response header
+// and the speed is measured over the streamed bytes. A node is accepted only
+// when all targets pass; the result carries the average delay and the
+// slowest site's speed.
+func VerifyTargets(ctx context.Context, cfg types.ProxyConfig, targets []string, timeout time.Duration) types.TestResult {
 	dialer, closeBox, err := StartNode(cfg)
 	if err != nil {
 		return types.TestResult{
@@ -98,39 +121,79 @@ func TestProxy(ctx context.Context, cfg types.ProxyConfig, targetURL string, tim
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	req, err := http.NewRequestWithContext(tCtx, "GET", targetURL, nil)
-	if err != nil {
-		return types.TestResult{
-			Config:  cfg,
-			Success: false,
-			Error:   err,
+	var checks []types.SiteCheck
+	var totalLatency time.Duration
+	var minSpeed int64 = -1
+	for _, target := range targets {
+		check := checkSite(ctx, client, target, timeout)
+		check.URL = target
+		if !check.OK {
+			return types.TestResult{
+				Config:     cfg,
+				Success:    false,
+				StatusCode: check.StatusCode,
+				Error:      fmt.Errorf("%s: no usable answer within %s", target, timeout),
+			}
+		}
+		checks = append(checks, check)
+		totalLatency += check.Latency
+		if minSpeed < 0 || check.SpeedKbps < minSpeed {
+			minSpeed = check.SpeedKbps
 		}
 	}
-
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return types.TestResult{
-			Config:  cfg,
-			Success: false,
-			Error:   err,
-		}
-	}
-	defer resp.Body.Close()
-
-	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
-	latency := time.Since(start)
 
 	return types.TestResult{
 		Config:     cfg,
 		Success:    true,
-		StatusCode: resp.StatusCode,
-		Latency:    latency,
+		StatusCode: checks[0].StatusCode,
+		Latency:    totalLatency / time.Duration(len(checks)),
+		SpeedKbps:  minSpeed,
+		Sites:      checks,
 	}
+}
+
+// checkSite measures one target: the real delay is the time to the response
+// header and up to speedTestBytes of the body are streamed for the speed
+// measurement. A site passes when it answers with a non-error status and the
+// body download completes within the timeout — a download still running at
+// the deadline means the node is too slow for that site.
+func checkSite(ctx context.Context, client *http.Client, url string, timeout time.Duration) types.SiteCheck {
+	check := types.SiteCheck{URL: url}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, url, nil)
+	if err != nil {
+		return check
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return check
+	}
+	defer resp.Body.Close()
+	check.StatusCode = resp.StatusCode
+	check.Latency = time.Since(start)
+
+	n, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, speedTestBytes))
+	elapsed := time.Since(start)
+	check.Bytes = n
+	if copyErr != nil {
+		return check // the deadline hit mid-download: the node is too slow
+	}
+	if resp.StatusCode >= 400 || n == 0 {
+		return check
+	}
+	check.OK = true
+	if elapsed > 0 {
+		check.SpeedKbps = int64(float64(n) / elapsed.Seconds() / 1024)
+	}
+	return check
 }
 
 // resolveDialer returns the in-process dialer of the tested node. Nodes backed by
@@ -152,7 +215,7 @@ func resolveDialer(b *box.Box, cfg types.ProxyConfig) (N.Dialer, error) {
 	return outbound, nil
 }
 
-func RunPool(ctx context.Context, configs []types.ProxyConfig, targetURL string, concurrency int, timeout time.Duration, onResult func(types.TestResult)) {
+func RunPool(ctx context.Context, configs []types.ProxyConfig, targets []string, concurrency int, timeout time.Duration, onResult func(types.TestResult)) {
 	if concurrency <= 0 {
 		concurrency = 20
 	}
@@ -199,7 +262,7 @@ func RunPool(ctx context.Context, configs []types.ProxyConfig, targetURL string,
 						}
 						continue
 					}
-					res := TestProxy(ctx, cfg, targetURL, timeout)
+					res := VerifyTargets(ctx, cfg, targets, timeout)
 					select {
 					case <-ctx.Done():
 						return

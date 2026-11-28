@@ -39,7 +39,7 @@ func (s *stringSliceFlag) Set(value string) error {
 }
 
 func main() {
-	targetURLFlag := flag.String("url", tester.DefaultTargetURL, "Target test URL")
+	targetURLFlag := flag.String("url", "", "Override the verification targets with a single URL (empty = instagram.com + youtube.com + google.com, each checked for real delay and streamed up to 2MB for speed; a node is accepted only when ALL of them work)")
 	concurrencyFlag := flag.Int("c", 20, "Concurrency workers")
 	timeoutFlag := flag.Duration("timeout", 15*time.Second, "Test timeout duration")
 	batchFlag := flag.Int("batch", runner.DefaultBatchSize, "Configs parsed/tested per batch (bounds RAM)")
@@ -128,6 +128,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// verification targets: the built-in instagram/youtube/google set unless
+	// -url overrides it with a single URL
+	targets := tester.DefaultTargets()
+	if trimmed := strings.TrimSpace(*targetURLFlag); trimmed != "" {
+		targets = strings.Split(trimmed, ",")
+	}
+
 	// The cache question is asked once, before any source is fetched, so the run
 	// either reuses the files of a previous run or refreshes them from their
 	// source links.
@@ -164,7 +171,7 @@ func main() {
 
 	startTime := time.Now()
 	err = runner.RunBatches(rootCtx, rawLinks, runner.BatchConfig{
-		TargetURL:      *targetURLFlag,
+		TargetURLs:     targets,
 		Concurrency:    *concurrencyFlag,
 		Timeout:        *timeoutFlag,
 		BatchSize:      *batchFlag,

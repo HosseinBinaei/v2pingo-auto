@@ -1,6 +1,7 @@
 package tester
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -27,11 +28,18 @@ func TestCreateBoxContext(t *testing.T) {
 	}
 }
 
-// TestDefaultTargetURL locks the verification target every run uses unless
-// -url overrides it: an HTTPS URL that answers plain GETs worldwide.
-func TestDefaultTargetURL(t *testing.T) {
-	if DefaultTargetURL != "https://cloudflare.com" {
-		t.Errorf("DefaultTargetURL = %q, want %q", DefaultTargetURL, "https://cloudflare.com")
+// TestDefaultTargets locks the built-in verification targets a run checks
+// unless -url overrides them: instagram, youtube and google — the services
+// that must really work for a node to be accepted.
+func TestDefaultTargets(t *testing.T) {
+	targets := DefaultTargets()
+	want := []string{
+		"https://www.instagram.com/",
+		"https://www.youtube.com/",
+		"https://www.google.com/",
+	}
+	if strings.Join(targets, ",") != strings.Join(want, ",") {
+		t.Errorf("DefaultTargets = %q, want %q", targets, want)
 	}
 }
 
@@ -62,11 +70,93 @@ func TestTestProxyDirect(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("expected status 200, got %d", res.StatusCode)
 	}
+	if len(res.Sites) != 1 || !res.Sites[0].OK || res.Sites[0].Bytes == 0 {
+		t.Fatalf("expected one passing site check with bytes, got %+v", res.Sites)
+	}
+}
+
+// TestVerifyTargets_AcceptedOnlyWhenAllSitesPass: a node is accepted only
+// when EVERY verification target answers and streams; one failing site
+// rejects the node and the failing URL is named in the error.
+func TestVerifyTargets_AcceptedOnlyWhenAllSitesPass(t *testing.T) {
+	cfg := types.ProxyConfig{
+		Index:    1,
+		Protocol: "direct",
+		Host:     "127.0.0.1",
+		Port:     80,
+		Options: option.Outbound{
+			Type: "direct",
+			Tag:  "proxy",
+		},
+	}
+
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 2048))
+	}))
+	defer good.Close()
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		// stream one byte per 200ms: a 2KB window takes 400ms — fine; the
+		// failing part is the site that never answers at all below
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte("y"))
+	}))
+	defer slow.Close()
+
+	deadURL := "http://127.0.0.1:1/"
+
+	ctx := context.Background()
+
+	// all good sites pass
+	res := VerifyTargets(ctx, cfg, []string{good.URL, good.URL}, 5*time.Second)
+	if !res.Success {
+		t.Fatalf("expected success with two good targets, got: %v", res.Error)
+	}
+	if res.SpeedKbps <= 0 {
+		t.Fatalf("expected a measured speed, got %d", res.SpeedKbps)
+	}
+
+	// one dead site rejects the node and names it
+	res = VerifyTargets(ctx, cfg, []string{good.URL, deadURL}, 3*time.Second)
+	if res.Success {
+		t.Fatal("a node failing one target must not be accepted")
+	}
+	if !strings.Contains(res.Error.Error(), deadURL) {
+		t.Fatalf("error must name the failing target: %v", res.Error)
+	}
+}
+
+// TestCheckSite_SpeedWindow verifies the speed measurement: a server with a
+// known payload yields bytes, latency and a positive speed, and a payload
+// larger than the 2MB window is capped.
+func TestCheckSite_SpeedWindow(t *testing.T) {
+	big := bytes.Repeat([]byte("z"), 3*1024*1024) // 3MB: bigger than the window
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(big)
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	check := checkSite(context.Background(), client, srv.URL, 10*time.Second)
+
+	if !check.OK {
+		t.Fatalf("expected the site check to pass, got status %d", check.StatusCode)
+	}
+	if check.Bytes != speedTestBytes {
+		t.Fatalf("bytes = %d, want the %d window", check.Bytes, speedTestBytes)
+	}
+	if check.Latency <= 0 || check.SpeedKbps <= 0 {
+		t.Fatalf("expected latency and speed measurements, got %+v", check)
+	}
 }
 
 func TestRunPool(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok")) // the acceptance check requires a streamed body
 	}))
 	defer srv.Close()
 
@@ -93,7 +183,7 @@ func TestRunPool(t *testing.T) {
 	var results []types.TestResult
 
 	ctx := context.Background()
-	RunPool(ctx, configs, srv.URL, 2, 5*time.Second, func(res types.TestResult) {
+	RunPool(ctx, configs, []string{srv.URL}, 2, 5*time.Second, func(res types.TestResult) {
 		mu.Lock()
 		results = append(results, res)
 		mu.Unlock()

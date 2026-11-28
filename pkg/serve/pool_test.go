@@ -58,6 +58,19 @@ func TestSelectEntries_RanksByLatencyAndCaps(t *testing.T) {
 }
 
 // A dial failure marks the node bad and the next node serves the connection.
+// Measured speed dominates the ranking: a node with a worse ping but a much
+// fatter pipe ranks first, because the pool exists to move traffic.
+func TestSelectEntries_RanksBySpeedFirst(t *testing.T) {
+	entries := []reporter.ResultEntry{
+		{Link: "fast-ping-slow-pipe", LatencyMs: 10, SpeedKbps: 100},
+		{Link: "slow-ping-fat-pipe", LatencyMs: 500, SpeedKbps: 5000},
+	}
+	got := SelectEntries(entries, 2)
+	if got[0].Link != "slow-ping-fat-pipe" {
+		t.Fatalf("speed must dominate the ranking: %+v", got)
+	}
+}
+
 func TestPool_FailoverMarksBadAndSkips(t *testing.T) {
 	pool := quietPool()
 	pool.nodes = []*Node{

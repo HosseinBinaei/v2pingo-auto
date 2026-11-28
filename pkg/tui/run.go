@@ -128,7 +128,8 @@ func startTests(prog *tea.Program, cfg FormConfig, opts Options, rawLinks []stri
 		prog.Send(TotalMsg{Total: len(filtered)})
 		col := &Collector{}
 		runErr := runner.RunBatches(ctx, filtered, runner.BatchConfig{
-			TargetURL:      cfg.TargetURL,
+			// the form field holds one URL or a comma-separated list
+			TargetURLs:     strings.Split(cfg.TargetURL, ","),
 			Concurrency:    cfg.Workers,
 			Timeout:        cfg.Timeout,
 			BatchSize:      runner.DefaultBatchSize,

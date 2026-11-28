@@ -24,7 +24,9 @@ const DefaultBatchSize = 5000
 // batch (append mode); CheckpointFile stores the completed-batch count so an
 // interrupted run resumes where it left off instead of starting over.
 type BatchConfig struct {
-	TargetURL      string
+	// TargetURLs are the verification targets: a node is accepted only when
+	// every one of them answers and streams its page.
+	TargetURLs     []string
 	Concurrency    int
 	Timeout        time.Duration
 	BatchSize      int
@@ -121,7 +123,7 @@ func RunBatches(ctx context.Context, rawLinks []string, cfg BatchConfig, onResul
 		if len(configs) > 0 {
 			var batchLinks []string
 			var batchEntries []reporter.ResultEntry
-			tester.RunPool(ctx, configs, cfg.TargetURL, cfg.Concurrency, cfg.Timeout, func(res types.TestResult) {
+			tester.RunPool(ctx, configs, cfg.TargetURLs, cfg.Concurrency, cfg.Timeout, func(res types.TestResult) {
 				if reporter.IsSavable(res) {
 					batchLinks = append(batchLinks, res.Config.RawLink)
 					batchEntries = append(batchEntries, reporter.ResultEntry{
@@ -130,6 +132,7 @@ func RunBatches(ctx context.Context, rawLinks []string, cfg BatchConfig, onResul
 						Host:      res.Config.Host,
 						Port:      res.Config.Port,
 						LatencyMs: res.Latency.Milliseconds(),
+						SpeedKbps: res.SpeedKbps,
 					})
 				}
 				if onResult != nil {

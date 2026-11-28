@@ -210,6 +210,7 @@ func TestCLIIntegrationPastesResults(t *testing.T) {
 
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok")) // the multi-site acceptance check requires a streamed body
 	}))
 	defer targetSrv.Close()
 
@@ -285,6 +286,7 @@ func TestCLIIntegrationPasteDeclined(t *testing.T) {
 
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok")) // the multi-site acceptance check requires a streamed body
 	}))
 	defer targetSrv.Close()
 
@@ -353,6 +355,7 @@ func localProxyEnv(t *testing.T) (subURL, targetURL string) {
 
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok")) // the multi-site acceptance check requires a streamed body
 	}))
 	t.Cleanup(targetSrv.Close)
 
@@ -675,10 +678,10 @@ func TestCLIIntegrationSubscriptionFile(t *testing.T) {
 	}
 }
 
-// TestCLIDefaultTargetURL verifies the -url flag ships the cloudflare.com
-// default: -h prints every flag with its default value, so the usage text
-// shows exactly what a plain run without -url would test against. (-h exits
-// with status 2, so its error is expected and ignored.)
+// TestCLIDefaultTargetURL verifies the -url flag ships the built-in
+// three-site acceptance default: -h prints every flag with its description,
+// so the usage text shows exactly what a plain run without -url would check.
+// (-h exits with status 2, so its error is expected and ignored.)
 func TestCLIDefaultTargetURL(t *testing.T) {
 	binPath := pasteTestBinary(t, "v2pingo_default_url_test.exe")
 
@@ -687,8 +690,10 @@ func TestCLIDefaultTargetURL(t *testing.T) {
 	if !strings.Contains(outStr, "-url") {
 		t.Fatalf("usage output is missing the -url flag:\n%s", outStr)
 	}
-	if !strings.Contains(outStr, fmt.Sprintf("(default %q)", "https://cloudflare.com")) {
-		t.Errorf("expected -url to default to %q, got:\n%s", "https://cloudflare.com", outStr)
+	for _, fragment := range []string{"instagram.com", "youtube.com", "google.com"} {
+		if !strings.Contains(outStr, fragment) {
+			t.Errorf("expected the -url description to mention %s, got:\n%s", fragment, outStr)
+		}
 	}
 }
 

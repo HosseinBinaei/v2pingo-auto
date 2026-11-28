@@ -94,9 +94,11 @@ concurrency and timeout controls.
   be fed straight back into a v2rayN / sing-box client.
 - **Hardened fetching:** subscription downloads send a `v2rayN/6.0` User-Agent, which avoids some
   host-based blocks.
-- **Bounded response read:** each test reads only the first ~4 KB of the response body, so the
-  reported latency reflects the handshake plus time-to-first-bytes rather than a full page
-  download.
+- **Real multi-site acceptance:** every node is verified against
+  **instagram.com**, **youtube.com** and **google.com** — the real delay (time to each
+  response header) and a **2 MB download window per site** are measured, and a node is
+  accepted only when ALL three sites work. The slowest site's speed is stored with the
+  result and drives the proxy pool ranking.
 - **Opt-in shareable results:**
   - Once the results file is written, the tool asks whether to upload it to a paste
     service (paste.rs by default) — answering `y` / `yes` uploads it and prints the link,
@@ -309,7 +311,8 @@ Run the tool from the directory that contains `sub-input.txt`, so the subscripti
 ### 1. Default run
 
 Reads the subscription URLs listed in `sub-input.txt`, extracts all supported configurations,
-deduplicates them, and tests against `https://cloudflare.com` with 20 workers:
+deduplicates them, and verifies every node against instagram.com, youtube.com and google.com
+(default; override with `-url`) with 20 workers:
 
 ```bash
 # Linux / macOS
@@ -421,12 +424,15 @@ every dead node:
    connection fail fast here, before any sing-box instance or HTTP request is created.
    UDP-based transports (**WireGuard**, **Hysteria2**) never complete a TCP handshake and are
    skipped straight to phase 2.
-2. **Phase 2 — end-to-end HTTP.** An ephemeral in-process sing-box `Box` is created with a
-   single outbound (or WireGuard endpoint), an `http.Client` is routed through that
-   outbound's `DialContext`, and a real `GET` request is sent to the target URL. The measured
-   latency is the true HTTP round-trip time.
+2. **Phase 2 — end-to-end multi-site verification.** An ephemeral in-process sing-box `Box`
+   is created with a single outbound (or WireGuard endpoint), an `http.Client` is routed
+   through that outbound's `DialContext`, and EVERY verification target — instagram.com,
+   youtube.com and google.com by default — is checked: the real delay is the time to each
+   response header, and up to 2 MB of each response body is streamed to measure the node's
+   real throughput. One failing site rejects the whole node.
 
-A configuration is only saved when it returns an HTTP **2xx** status code.
+A configuration is only saved when all three sites pass with a non-error status inside the
+timeout. The JSONL results carry the average delay and the slowest site's speed.
 
 ---
 
@@ -491,7 +497,7 @@ Refresh subscriptions from their source links? [y/N]:
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `-url` | `string` | `https://cloudflare.com` | Target test URL for end-to-end HTTP GET verification. |
+| `-url` | `string` | *(empty)* | Override the verification targets with a single URL. Empty = the built-in three-site acceptance check (instagram.com + youtube.com + google.com). |
 | `-c` | `int` | `20` | Concurrency level (number of worker goroutines). |
 | `-timeout` | `duration` | `15s` | Timeout for each proxy configuration test. |
 | `-batch` | `int` | `5000` | Configs parsed/tested per batch (bounds RAM; results are appended incrementally). |
