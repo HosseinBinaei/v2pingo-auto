@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -212,67 +211,26 @@ func TestServeConn_AccountsTrafficPerUser(t *testing.T) {
 	}
 }
 
-// An Iranian destination bypasses the pool entirely and dials directly from
-// this server. The pool below is empty, so any pool dial would fail hard;
-// the connection only works when the direct path is taken.
-func TestServeConn_DirectRoutingForIranianHosts(t *testing.T) {
-	// a plain local echo server plays the "Iranian" destination
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer echo.Close()
-	go func() {
-		for {
-			c, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				_, _ = io.Copy(c, c)
-				_ = c.Close()
-			}()
-		}
-	}()
-	_, portText, _ := net.SplitHostPort(echo.Addr().String())
-	pnum, err := strconv.ParseUint(portText, 10, 16)
-	if err != nil {
-		t.Fatalf("echo port: %v", err)
-	}
-	port := uint16(pnum)
-
-	router := NewDirectRouter()
-	router.swap(map[string]struct{}{"ir": {}}, mustParseCidrs(t, "127.0.0.0/8"))
+// With a selector, a destination whose probe fails falls back to the standard
+// pool failover path — here the pool itself serves the connection.
+func TestServeConn_SelectorFallbackToPool(t *testing.T) {
 	store := testStore("u", "p")
-	emptyPool := quietPool() // zero nodes: the pool path cannot succeed
+	pool := quietPool()
+	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
+	selector := NewDestSelector(pool)
+	selector.probeFn = func(context.Context, int, string) (time.Duration, error) {
+		return 0, errors.New("probe broken")
+	}
 
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, store, emptyPool, router, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, pool, selector, 5*time.Second)
 	}()
 
-	mustWrite(t, client, []byte{5, 1, 2})
-	mustRead(t, client, []byte{5, 2})
-	mustWrite(t, client, []byte{1, 1, 'u', 1, 'p'})
-	mustRead(t, client, []byte{1, 0})
-	mustWrite(t, client, []byte{5, 1, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)}) // CONNECT 127.0.0.1:<echo port>, ATYP=IPv4
-	mustRead(t, client, []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-	mustWrite(t, client, []byte("direct-ping"))
-	mustRead(t, client, []byte("direct-ping"))
+	handshakeAndConnect(t, client, "u", "p")
+	mustWrite(t, client, []byte("hello"))
+	mustRead(t, client, []byte("hello")) // relay still works through the pool
 	_ = client.Close()
 	<-done
-}
-
-func mustParseCidrs(t *testing.T, cidrs ...string) []*net.IPNet {
-	t.Helper()
-	var out []*net.IPNet
-	for _, c := range cidrs {
-		_, ipnet, err := net.ParseCIDR(c)
-		if err != nil {
-			t.Fatalf("parse %s: %v", c, err)
-		}
-		out = append(out, ipnet)
-	}
-	return out
 }

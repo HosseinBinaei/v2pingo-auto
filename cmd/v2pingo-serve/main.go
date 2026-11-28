@@ -22,7 +22,7 @@ func main() {
 	authFileFlag := flag.String("auth-file", "serve-auth.txt", "File that stores the seed user:pass credentials (created on first start, mode 0600)")
 	usersFileFlag := flag.String("users-file", "serve-users.json", "JSON file holding every SOCKS user, password and traffic counter (mode 0600)")
 	panelFileFlag := flag.String("panel-file", "panel.json", "JSON file holding the admin panel login and its secret URL path (created on first start, mode 0600)")
-	geoDirFlag := flag.String("geo-dir", "geo", "Directory caching the Iran direct-routing lists (domains from v2fly category-ir, IP ranges from APNIC, refreshed daily; empty disables direct routing)")
+	destProbeFlag := flag.Bool("dest-probe", true, "Route every destination through the pool node measured fastest for it (probed on the first visit of each site, cached 10 minutes)")
 	resultsDirFlag := flag.String("results-dir", "results", "Directory with the results_*.jsonl files written by v2pingo runs")
 	topFlag := flag.Int("top", 10, "How many of the fastest measured nodes stay live in the rotation")
 	rotateFlag := flag.Duration("rotate", time.Minute, "How long one node stays active before rotating to the next (0 = stay on the best node until it fails)")
@@ -39,7 +39,7 @@ func main() {
 		Password:    *passFlag,
 		UsersFile:   *usersFileFlag,
 		PanelFile:   *panelFileFlag,
-		GeoDir:      *geoDirFlag,
+		DestProbe:   *destProbeFlag,
 		ResultsDir:  *resultsDirFlag,
 		Top:         *topFlag,
 		Rotate:      *rotateFlag,

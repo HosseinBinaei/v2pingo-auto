@@ -43,11 +43,11 @@ var (
 // ServeConn runs the full SOCKS5 lifecycle for one client connection: method
 // negotiation (username/password auth only), RFC 1929 subnegotiation against
 // the user store, a CONNECT request, and the bidirectional relay through the
-// pool with per-user traffic counting. Iranian destinations bypass the pool
-// and leave directly from this server. The connection is always closed.
-// Returned errors are one-line reasons suitable for the daemon log; a nil
-// return means the relay ended normally.
-func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, router *DirectRouter, dialTimeout time.Duration) error {
+// pool with per-user traffic counting. With a selector, every destination is
+// routed through the node measured fastest for it. The connection is always
+// closed. Returned errors are one-line reasons suitable for the daemon log; a
+// nil return means the relay ended normally.
+func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, selector *DestSelector, dialTimeout time.Duration) error {
 	defer conn.Close()
 
 	if err := negotiateAuth(conn); err != nil {
@@ -79,23 +79,22 @@ func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool,
 
 	destination := M.ParseSocksaddr(net.JoinHostPort(host, strconv.Itoa(int(port))))
 
-	// Iranian domains and IP ranges must not touch the proxy nodes at all:
-	// the connection leaves from this server directly, with no node fallback.
-	if router != nil && router.Match(host) {
-		var direct net.Dialer
-		dctx, dcancel := context.WithTimeout(ctx, dialTimeout)
-		remote, derr := direct.DialContext(dctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
-		dcancel()
-		if derr != nil {
-			_ = writeReply(client, replyGeneralFailure)
-			return fmt.Errorf("direct dial %s:%d: %w", host, port, derr)
+	// Adaptive per-destination routing: the selector measures every live node
+	// against this destination and caches the fastest one per host, so each
+	// site rides its own best node. A pick or pick-dial failure falls back to
+	// the standard active-node failover path.
+	if selector != nil {
+		if idx, perr := selector.Pick(ctx, host, port); perr == nil {
+			remote, derr := pool.DialNode(ctx, idx, "tcp", destination, dialTimeout)
+			if derr == nil {
+				defer remote.Close()
+				if werr := writeReply(client, replySuccess); werr != nil {
+					return fmt.Errorf("reply: %w", werr)
+				}
+				relay(client, remote)
+				return nil
+			}
 		}
-		defer remote.Close()
-		if werr := writeReply(client, replySuccess); werr != nil {
-			return fmt.Errorf("reply: %w", werr)
-		}
-		relay(client, remote)
-		return nil
 	}
 
 	remote, err := pool.DialContext(ctx, "tcp", destination, dialTimeout)

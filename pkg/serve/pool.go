@@ -188,6 +188,41 @@ func (p *Pool) Close() {
 	closeNodes(nodes)
 }
 
+// Len reports the number of live nodes.
+func (p *Pool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.nodes)
+}
+
+// nodeDialer returns the dialer of node idx, for the destination prober.
+func (p *Pool) nodeDialer(idx int) (N.Dialer, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if idx < 0 || idx >= len(p.nodes) {
+		return nil, false
+	}
+	return p.nodes[idx].dialer, true
+}
+
+// DialNode dials through one specific pool node by index, without touching
+// the active-node rotation state.
+func (p *Pool) DialNode(ctx context.Context, idx int, network string, destination M.Socksaddr, timeout time.Duration) (net.Conn, error) {
+	p.mu.Lock()
+	var node *Node
+	if idx >= 0 && idx < len(p.nodes) {
+		node = p.nodes[idx]
+	}
+	skip := node == nil || node.bad
+	p.mu.Unlock()
+	if node == nil || skip {
+		return nil, fmt.Errorf("node %d is not available", idx)
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return node.dialer.DialContext(attemptCtx, network, destination)
+}
+
 // Stats reports the display string of the active node and how many nodes
 // there are in total.
 func (p *Pool) Stats() (display string, healthy, total int) {
