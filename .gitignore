@@ -20,8 +20,13 @@ cmd/v2pingo/*.checkpoint
 # Fetched subscription sources
 cache/
 
-# Generated SOCKS credentials of v2pingo-serve
+# SSH keys and server connection info (never publish)
+/ssh/
+
+# Generated credentials of v2pingo-serve
 serve-auth.txt
+serve-users.json
+panel.json
 
 # Editor / IDE
 .vscode/
