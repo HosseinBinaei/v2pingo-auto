@@ -25,6 +25,7 @@ type Options struct {
 	Password    string        // explicit override of the stored seed password (empty = stored/generated)
 	UsersFile   string        // JSON file holding every SOCKS user, password and traffic counter
 	PanelFile   string        // JSON file holding the admin panel login and its secret URL path
+	GeoDir      string        // directory caching the Iran direct-routing lists (empty disables direct routing)
 	ResultsDir  string        // directory holding the results_*.jsonl files written by v2pingo runs
 	Top         int           // how many of the fastest measured nodes stay live in the rotation
 	Rotate      time.Duration // how long one node stays active before rotating
@@ -64,6 +65,19 @@ func Run(ctx context.Context, opts Options) error {
 		log.Printf("no results_*.jsonl in %s yet — waiting for the first v2pingo run", opts.ResultsDir)
 	}
 
+	// Iranian domains and IP ranges bypass the pool and leave from this
+	// server directly; the lists refresh daily.
+	var router *DirectRouter
+	if opts.GeoDir != "" {
+		router, err = LoadDirectRules(opts.GeoDir)
+		if err != nil {
+			log.Printf("warn: ir geo lists unavailable, only the .ir TLD routes directly: %v", err)
+		}
+		domains, cidrs := router.Size()
+		log.Printf("ir bypass active: %d domains, %d ip ranges route directly (refreshing daily)", domains, cidrs)
+		go router.RefreshLoop(ctx, opts.GeoDir)
+	}
+
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.Port))
 	if err != nil {
 		return fmt.Errorf("listen on :%d: %w", opts.Port, err)
@@ -90,14 +104,14 @@ func Run(ctx context.Context, opts Options) error {
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		go handleConn(ctx, conn, store, pool, panelHandler, opts.DialTimeout)
+		go handleConn(ctx, conn, store, pool, panelHandler, router, opts.DialTimeout)
 	}
 }
 
 // handleConn sniffs the first byte and routes the connection: 0x05 starts a
 // SOCKS5 handshake, anything else is served as plain HTTP by the admin
 // panel. Nothing else on this port is reachable from the internet.
-func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, panel http.Handler, dialTimeout time.Duration) {
+func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, panel http.Handler, router *DirectRouter, dialTimeout time.Duration) {
 	pc := &prefixConn{Conn: conn}
 	var head [1]byte
 	// both protocols send their first byte immediately; the deadline only
@@ -111,7 +125,7 @@ func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool
 	_ = conn.SetReadDeadline(time.Time{})
 	pc.prefix = head[:n]
 	if head[0] == socksVersion {
-		if err := ServeConn(ctx, pc, store, pool, dialTimeout); err != nil {
+		if err := ServeConn(ctx, pc, store, pool, router, dialTimeout); err != nil {
 			log.Printf("%s: %v", conn.RemoteAddr(), err)
 		}
 		return
