@@ -578,10 +578,19 @@ rotates to the next one every minute.
   next node.
 - **Live results:** the server watches the results directory, so a fresh test
   run refreshes the pool as soon as its file appears and grows.
-- **Credentials:** generated once on first start (strong random user and
-  password) and stored in `serve-auth.txt` (mode `0600`); override with
-  `-user` / `-pass`. Clients that do not offer username/password
-  authentication are rejected.
+- **Multi-user accounts:** every SOCKS client authenticates with its own
+  username/password pair. Accounts live in `serve-users.json` (mode `0600`);
+  an older single-credential `serve-auth.txt` is imported as the first
+  account on upgrade.
+- **Admin web panel:** the same port also serves a small management panel —
+  a connection whose first byte is `0x05` is SOCKS5, anything else is HTTP.
+  The panel lives under a secret random URL path (e.g.
+  `http://<server-ip>:1080/<random-path>/`), is protected by an admin
+  username/password pair, and shows every account with its uploaded and
+  downloaded bytes; accounts can be created and deleted live. Deleting an
+  account drops its open connections immediately, so it is truly revoked;
+  creating one makes it usable instantly. The panel login and its secret path
+  are generated on first start and stored in `panel.json` (mode `0600`).
 
 ### Server deployment (Ubuntu, systemd)
 
@@ -595,8 +604,8 @@ sudo systemctl enable --now v2pingo-test.timer
 # run the first test now instead of waiting for the timer
 sudo systemctl start v2pingo-test.service
 
-# the generated credentials
-cat ~/v2pingo-auto/serve-auth.txt
+# the panel URL (secret path) and the admin login
+cat ~/v2pingo-auto/panel.json
 journalctl -u v2pingo-serve -f
 ```
 
@@ -607,7 +616,10 @@ service runs `v2pingo-serve` with its defaults (port `1080`, top `10`, rotate
 
 Open the listener port (TCP `1080` by default) in your cloud firewall — on AWS
 that is the instance's Security Group — and point any SOCKS5 client at
-`<server-ip>:1080` with the generated username and password.
+`<server-ip>:1080` with a proxy account from the panel. The panel itself is
+plain HTTP protected only by its secret path and the admin login, so prefer
+opening it through an SSH tunnel (`ssh -L 1080:127.0.0.1:1080 <server>`) when
+the network is not trusted.
 
 ---
 
