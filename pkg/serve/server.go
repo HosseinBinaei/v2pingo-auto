@@ -3,12 +3,12 @@ package serve
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,10 +19,12 @@ import (
 
 // Options configures the proxy daemon.
 type Options struct {
-	Port        int           // TCP port of the SOCKS5 listener (binds all interfaces)
-	AuthFile    string        // file that stores the user:pass pair (created on first start)
-	User        string        // explicit override of the stored username (empty = stored/generated)
-	Password    string        // explicit override of the stored password (empty = stored/generated)
+	Port        int           // TCP port of the SOCKS5 listener and the admin panel (binds all interfaces)
+	AuthFile    string        // file that stores the seed user:pass pair (created on first start)
+	User        string        // explicit override of the stored seed username (empty = stored/generated)
+	Password    string        // explicit override of the stored seed password (empty = stored/generated)
+	UsersFile   string        // JSON file holding every SOCKS user, password and traffic counter
+	PanelFile   string        // JSON file holding the admin panel login and its secret URL path
 	ResultsDir  string        // directory holding the results_*.jsonl files written by v2pingo runs
 	Top         int           // how many of the fastest measured nodes stay live in the rotation
 	Rotate      time.Duration // how long one node stays active before rotating
@@ -30,13 +32,29 @@ type Options struct {
 }
 
 // Run starts the SOCKS5 listener and the background pool loops and blocks
-// until ctx is cancelled or the listener fails.
+// until ctx is cancelled or the listener fails. The same port carries the
+// admin panel: a connection whose first byte is 0x05 is SOCKS5, anything
+// else is plain HTTP and lands on the panel handler.
 func Run(ctx context.Context, opts Options) error {
-	cred, err := loadCredentials(opts.AuthFile, opts.User, opts.Password)
+	store, err := LoadUserStore(opts.UsersFile)
 	if err != nil {
 		return err
 	}
-	log.Printf("SOCKS5 proxy on :%d — user %s (credentials in %s)", opts.Port, cred.User, opts.AuthFile)
+	if store.Count() == 0 {
+		seedUser, seedPass, err := loadCredentials(opts.AuthFile, opts.User, opts.Password)
+		if err != nil {
+			return err
+		}
+		store.Seed(seedUser, seedPass)
+		log.Printf("seeded SOCKS user %s from %s", seedUser, opts.AuthFile)
+	}
+	panel, err := loadPanelConfig(opts.PanelFile, opts.Port)
+	if err != nil {
+		return err
+	}
+	log.Printf("SOCKS5 proxy on :%d — %d user(s), users in %s", opts.Port, store.Count(), opts.UsersFile)
+	log.Printf("admin panel: http://<this-server>:%d/%s — admin user %s (config in %s)",
+		opts.Port, panel.Path, panel.User, opts.PanelFile)
 
 	pool := &Pool{}
 	current := newestResults(opts.ResultsDir)
@@ -53,6 +71,7 @@ func Run(ctx context.Context, opts Options) error {
 	_, healthy, total := pool.Stats()
 	log.Printf("ready: %d node(s) in rotation, %d healthy", total, healthy)
 
+	go store.FlushLoop(ctx, 10*time.Second)
 	go refreshLoop(ctx, pool, opts, current)
 	go rotateLoop(ctx, pool, opts.Rotate)
 
@@ -61,6 +80,7 @@ func Run(ctx context.Context, opts Options) error {
 		_ = listener.Close()
 	}()
 
+	panelHandler := newPanelHandler(panel, store)
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -70,12 +90,68 @@ func Run(ctx context.Context, opts Options) error {
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		go func() {
-			if err := ServeConn(ctx, conn, pool, &cred, opts.DialTimeout); err != nil {
-				log.Printf("%s: %v", conn.RemoteAddr(), err)
-			}
-		}()
+		go handleConn(ctx, conn, store, pool, panelHandler, opts.DialTimeout)
 	}
+}
+
+// handleConn sniffs the first byte and routes the connection: 0x05 starts a
+// SOCKS5 handshake, anything else is served as plain HTTP by the admin
+// panel. Nothing else on this port is reachable from the internet.
+func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, panel http.Handler, dialTimeout time.Duration) {
+	pc := &prefixConn{Conn: conn}
+	var head [1]byte
+	// both protocols send their first byte immediately; the deadline only
+	// bounds a client that connects and then stays silent
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, err := pc.Conn.Read(head[:])
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	pc.prefix = head[:n]
+	if head[0] == socksVersion {
+		if err := ServeConn(ctx, pc, store, pool, dialTimeout); err != nil {
+			log.Printf("%s: %v", conn.RemoteAddr(), err)
+		}
+		return
+	}
+	_ = http.Serve(&oneConnListener{conn: pc}, panel)
+}
+
+// oneConnListener feeds one already-accepted connection to http.Serve, which
+// expects a listener.
+type oneConnListener struct {
+	conn net.Conn
+	used bool
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	if l.used {
+		return nil, errors.New("listener has no more connections")
+	}
+	l.used = true
+	return l.conn, nil
+}
+
+func (l *oneConnListener) Close() error { return nil }
+
+func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+// prefixConn replays the sniffed first byte(s) before reading the socket, so
+// the SOCKS handshake and net/http both see a pristine stream.
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 // refreshLoop watches the results directory and rebuilds the pool whenever a
@@ -201,10 +277,10 @@ func loadEntries(path string) ([]reporter.ResultEntry, error) {
 	return entries, scanner.Err()
 }
 
-// loadCredentials returns the SOCKS5 credentials. Explicit flags win; the
-// auth file comes next (one "user:pass" line); when neither exists a strong
-// random pair is generated and stored so credentials survive restarts.
-func loadCredentials(path, user, password string) (Credentials, error) {
+// loadCredentials returns the seed SOCKS user:pass pair. Explicit flags win;
+// the auth file comes next (one "user:pass" line); when neither exists a
+// strong random pair is generated and stored so credentials survive restarts.
+func loadCredentials(path, user, password string) (string, string, error) {
 	if storedUser, storedPass, ok := readAuthFile(path); ok {
 		if user == "" {
 			user = storedUser
@@ -214,24 +290,22 @@ func loadCredentials(path, user, password string) (Credentials, error) {
 		}
 	}
 	if user == "" && password == "" {
-		var u [4]byte
-		var p [16]byte
-		if _, err := rand.Read(u[:]); err != nil {
-			return Credentials{}, err
+		var err error
+		if user, err = randomHex(4); err != nil {
+			return "", "", err
 		}
-		if _, err := rand.Read(p[:]); err != nil {
-			return Credentials{}, err
+		if password, err = randomHex(16); err != nil {
+			return "", "", err
 		}
-		user = "vp" + hex.EncodeToString(u[:])
-		password = hex.EncodeToString(p[:])
+		user = "vp" + user
 		if err := os.WriteFile(path, []byte(user+":"+password+"\n"), 0o600); err != nil {
-			return Credentials{}, fmt.Errorf("failed to store credentials in %s: %w", path, err)
+			return "", "", fmt.Errorf("failed to store credentials in %s: %w", path, err)
 		}
 	}
 	if user == "" || password == "" {
-		return Credentials{}, fmt.Errorf("need both -user and -pass (or a readable %s)", path)
+		return "", "", fmt.Errorf("need both -user and -pass (or a readable %s)", path)
 	}
-	return Credentials{User: user, Password: password}, nil
+	return user, password, nil
 }
 
 // readAuthFile parses the stored "user:pass" line.

@@ -16,10 +16,12 @@ import (
 )
 
 func main() {
-	portFlag := flag.Int("port", 1080, "TCP port of the SOCKS5 listener")
-	userFlag := flag.String("user", "", "SOCKS5 username (empty: from -auth-file or generated)")
-	passFlag := flag.String("pass", "", "SOCKS5 password (empty: from -auth-file or generated)")
-	authFileFlag := flag.String("auth-file", "serve-auth.txt", "File that stores the user:pass credentials (created on first start, mode 0600)")
+	portFlag := flag.Int("port", 1080, "TCP port of the SOCKS5 listener and the admin panel")
+	userFlag := flag.String("user", "", "Initial SOCKS username, used only when -users-file is empty (empty: from -auth-file or generated)")
+	passFlag := flag.String("pass", "", "Initial SOCKS password, used only when -users-file is empty (empty: from -auth-file or generated)")
+	authFileFlag := flag.String("auth-file", "serve-auth.txt", "File that stores the seed user:pass credentials (created on first start, mode 0600)")
+	usersFileFlag := flag.String("users-file", "serve-users.json", "JSON file holding every SOCKS user, password and traffic counter (mode 0600)")
+	panelFileFlag := flag.String("panel-file", "panel.json", "JSON file holding the admin panel login and its secret URL path (created on first start, mode 0600)")
 	resultsDirFlag := flag.String("results-dir", "results", "Directory with the results_*.jsonl files written by v2pingo runs")
 	topFlag := flag.Int("top", 10, "How many of the fastest measured nodes stay live in the rotation")
 	rotateFlag := flag.Duration("rotate", time.Minute, "How long one node stays active before rotating to the next")
@@ -34,6 +36,8 @@ func main() {
 		AuthFile:    *authFileFlag,
 		User:        *userFlag,
 		Password:    *passFlag,
+		UsersFile:   *usersFileFlag,
+		PanelFile:   *panelFileFlag,
 		ResultsDir:  *resultsDirFlag,
 		Top:         *topFlag,
 		Rotate:      *rotateFlag,
