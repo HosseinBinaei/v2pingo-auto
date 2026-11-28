@@ -9,9 +9,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=ubuntu
-WorkingDirectory=/home/ubuntu/v2pingo-auto
+WorkingDirectory=/home/ubuntu/v2pingo
 # Fully non-interactive: -cache=false always refreshes the sources instead of
 # silently retesting the cached copies, -paste=false keeps results local.
-ExecStart=/home/ubuntu/v2pingo-auto/v2pingo -tui=false -cache=false -paste=false
+# The test target is instagram.com so the node pool is ranked by real
+# Instagram performance, and 200 workers keep the run short.
+ExecStart=/home/ubuntu/v2pingo/v2pingo -tui=false -cache=false -paste=false -url https://www.instagram.com/ -c 200
 # A full run over thousands of configs can take far longer than the default.
 TimeoutStartSec=4h
