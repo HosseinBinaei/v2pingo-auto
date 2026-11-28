@@ -76,30 +76,52 @@ func TestFetchDirectDomains_PrefixesAndComments(t *testing.T) {
 	}
 }
 
-func TestFetchDirectCidrs_ConvertsAllocations(t *testing.T) {
-	fetch := fakeFetch(map[string]string{
-		"delegated-apnic-extended-latest": strings.Join([]string{
-			"# delegated file",
-			"2|apnic|20260101|20260101",
-			"apnic|IR|ipv4|5.144.128.0|2048|20230101|allocated", // 2^11 addresses -> /21
-			"apnic|IR|ipv4|62.60.128.0|4096|20230101|assigned",  // 2^12 -> /20
-			"apnic|IR|ipv6|2a0a:a000::|32|20230101|allocated",   // value IS the prefix
-			"apnic|NL|ipv4|5.0.0.0|4096|20230101|allocated",     // not Iran
-			"apnic|IR|asn|200000|20230101|allocated",            // not an address range
-			"apnic|IR|ipv4|10.0.0.0|3|20230101|allocated",       // odd size -> /30 is fine anyway
-		}, "\n"),
+func TestFetchDirectCidrs_PrimaryAndFallback(t *testing.T) {
+	// primary sources: the aggregated ipverse lists (plain CIDR lines)
+	primary := fakeFetch(map[string]string{
+		"ir/ipv4-aggregated.txt": "# Country: Iran (IR)\n2.144.0.0/14\n5.22.0.0/17\n",
+		"ir/ipv6-aggregated.txt": "# Country: Iran (IR)\n2a0a:a000::/32\n",
 	})
-	cidrs, err := fetchDirectCidrs(fetch)
+	cidrs, err := fetchDirectCidrs(primary)
 	if err != nil {
-		t.Fatalf("fetch cidrs: %v", err)
+		t.Fatalf("primary fetch: %v", err)
 	}
 	got := make([]string, 0, len(cidrs))
 	for _, c := range cidrs {
 		got = append(got, c.String())
 	}
-	want := []string{"5.144.128.0/21", "62.60.128.0/20", "2a0a:a000::/32", "10.0.0.0/30"}
+	want := []string{"2.144.0.0/14", "5.22.0.0/17", "2a0a:a000::/32"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("cidrs = %v, want %v", got, want)
+	}
+
+	// fallback: both ipverse files unreachable -> the APNIC delegated file
+	// is parsed instead (ipv4 value = address count, ipv6 value = prefix)
+	fallback := fakeFetch(map[string]string{
+		"delegated-apnic-extended-latest": strings.Join([]string{
+			"# delegated file",
+			"2|apnic|20260101|20260101",
+			"apnic|IR|ipv4|5.144.128.0|2048|20230101|allocated", // 2^11 addresses -> /21
+			"apnic|IR|ipv6|2a0a:a000::|32|20230101|allocated",   // value IS the prefix
+			"apnic|NL|ipv4|5.0.0.0|4096|20230101|allocated",     // not Iran
+			"apnic|IR|asn|200000|20230101|allocated",            // not an address range
+		}, "\n"),
+	})
+	cidrs, err = fetchDirectCidrs(fallback)
+	if err != nil {
+		t.Fatalf("apnic fallback: %v", err)
+	}
+	got = got[:0]
+	for _, c := range cidrs {
+		got = append(got, c.String())
+	}
+	if strings.Join(got, ",") != "5.144.128.0/21,2a0a:a000::/32" {
+		t.Fatalf("fallback cidrs = %v", got)
+	}
+
+	// nothing works anywhere: a combined error names every source
+	if _, err := fetchDirectCidrs(fakeFetch(map[string]string{})); err == nil {
+		t.Fatal("all sources failing must return an error")
 	}
 }
 

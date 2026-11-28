@@ -18,13 +18,17 @@ import (
 	"time"
 )
 
-// Iran-bypass sources. Both are the canonical upstreams the standard
-// geosite:ir / geoip:ir databases are built from:
+// Iran-bypass sources — the same upstreams the standard geosite:ir /
+// geoip:ir databases are built from:
 //   - domains: v2fly domain-list-community, category-ir (Iran TLDs, banks,
 //     government, shopping, media, ... resolved through its include: chain)
-//   - IP ranges: APNIC's delegated statistics, filtered to IR allocations
+//   - IP ranges: the aggregated per-country blocks from ipverse (plain CIDR
+//     lines generated from RIR delegations), falling back to APNIC's
+//     delegated statistics when that source yields nothing
 const (
 	domainListURL  = "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/"
+	ipv4BlocksURL  = "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/ir/ipv4-aggregated.txt"
+	ipv6BlocksURL  = "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/ir/ipv6-aggregated.txt"
 	apnicListURL   = "https://ftp.apnic.net/stats/apnic/delegated-apnic-extended-latest"
 	domainsCache   = "ir-domains.txt"
 	cidrsCache     = "ir-cidrs.txt"
@@ -139,8 +143,14 @@ func loadDirectRules(dir string, fetch fetcher) (*DirectRouter, error) {
 
 // httpFetch is the production fetcher behind the geo refreshes.
 func httpFetch(url string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	// a real User-Agent: some endpoints reject the Go default one
+	req.Header.Set("User-Agent", "v2pingo-serve")
 	client := &http.Client{Timeout: fetchTimeout}
-	resp, err := client.Get(url)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -237,11 +247,53 @@ func fetchDirectDomains(fetch fetcher) (map[string]struct{}, error) {
 	return domains, nil
 }
 
-// fetchDirectCidrs filters the APNIC delegated statistics down to the IR
-// allocations and converts each to a CIDR block. Per the RIR delegated
-// format, the ipv4 value is the address count and the ipv6 value is the
-// prefix length.
+// fetchDirectCidrs downloads the IR IP ranges: the aggregated per-country
+// lists from ipverse first (plain CIDR lines generated from RIR delegations),
+// falling back to the APNIC delegated statistics when that source yields
+// nothing.
 func fetchDirectCidrs(fetch fetcher) ([]*net.IPNet, error) {
+	v4, v4err := parseCidrFile(fetch, ipv4BlocksURL)
+	v6, v6err := parseCidrFile(fetch, ipv6BlocksURL)
+	if len(v4)+len(v6) == 0 {
+		apnic, apnicErr := fetchDirectCidrsFromApnic(fetch)
+		if apnicErr != nil {
+			return nil, fmt.Errorf("primary sources failed (%v, %v) and the APNIC fallback failed: %w", v4err, v6err, apnicErr)
+		}
+		return apnic, nil
+	}
+	if v4err != nil || v6err != nil {
+		log.Printf("warn: one ir ip-range source failed, using what landed: (%v, %v)", v4err, v6err)
+	}
+	return append(v4, v6...), nil
+}
+
+// parseCidrFile reads a plain list of CIDR blocks (one per line, # comments).
+func parseCidrFile(fetch fetcher, url string) ([]*net.IPNet, error) {
+	data, err := fetch(url)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", url, err)
+	}
+	var cidrs []*net.IPNet
+	for _, line := range strings.Split(string(data), "\n") {
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, ipnet, err := net.ParseCIDR(line); err == nil {
+			cidrs = append(cidrs, ipnet)
+		}
+	}
+	return cidrs, nil
+}
+
+// fetchDirectCidrsFromApnic filters the APNIC delegated statistics down to
+// the IR allocations and converts each to a CIDR block. Per the RIR
+// delegated format, the ipv4 value is the address count and the ipv6 value
+// is the prefix length.
+func fetchDirectCidrsFromApnic(fetch fetcher) ([]*net.IPNet, error) {
 	data, err := fetch(apnicListURL)
 	if err != nil {
 		return nil, err
