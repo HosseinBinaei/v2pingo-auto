@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,63 +40,54 @@ var (
 	errAddressNotSupported = errors.New("address type not supported")
 )
 
-// Credentials are the SOCKS5 username/password pair every client must present.
-type Credentials struct {
-	User     string
-	Password string
-}
-
-// match reports whether the presented pair equals the credentials. Both
-// compares are constant-time so authentication timing leaks nothing.
-func (c *Credentials) match(user, password string) bool {
-	if c == nil {
-		return false
-	}
-	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(c.User)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(c.Password)) == 1
-	return userOK && passOK
-}
-
 // ServeConn runs the full SOCKS5 lifecycle for one client connection: method
-// negotiation (username/password auth only), RFC 1929 subnegotiation, a
-// CONNECT request, and the bidirectional relay through the pool. The
-// connection is always closed. Returned errors are one-line reasons suitable
-// for the daemon log; a nil return means the relay ended normally.
-func ServeConn(ctx context.Context, conn net.Conn, pool *Pool, cred *Credentials, dialTimeout time.Duration) error {
+// negotiation (username/password auth only), RFC 1929 subnegotiation against
+// the user store, a CONNECT request, and the bidirectional relay through the
+// pool with per-user traffic counting. The connection is always closed.
+// Returned errors are one-line reasons suitable for the daemon log; a nil
+// return means the relay ended normally.
+func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, dialTimeout time.Duration) error {
 	defer conn.Close()
 
 	if err := negotiateAuth(conn); err != nil {
 		return fmt.Errorf("handshake: %w", err)
 	}
-	if err := authenticate(conn, cred); err != nil {
+	u, err := authenticate(conn, store)
+	if err != nil {
 		return fmt.Errorf("auth: %w", err)
 	}
-	host, port, err := readConnectRequest(conn)
+
+	// every byte of the session is attributed to this user
+	client := &countingConn{Conn: conn, user: u}
+	store.register(u, client)
+	defer store.unregister(u, client)
+
+	host, port, err := readConnectRequest(client)
 	if errors.Is(err, errCommandNotSupported) {
-		_ = writeReply(conn, replyCommandNotSupported)
+		_ = writeReply(client, replyCommandNotSupported)
 		return err
 	}
 	if errors.Is(err, errAddressNotSupported) {
-		_ = writeReply(conn, replyAddressNotSupported)
+		_ = writeReply(client, replyAddressNotSupported)
 		return err
 	}
 	if err != nil {
-		_ = writeReply(conn, replyGeneralFailure)
+		_ = writeReply(client, replyGeneralFailure)
 		return fmt.Errorf("request: %w", err)
 	}
 
 	destination := M.ParseSocksaddr(net.JoinHostPort(host, strconv.Itoa(int(port))))
 	remote, err := pool.DialContext(ctx, "tcp", destination, dialTimeout)
 	if err != nil {
-		_ = writeReply(conn, replyGeneralFailure)
+		_ = writeReply(client, replyGeneralFailure)
 		return fmt.Errorf("dial %s:%d: %w", host, port, err)
 	}
 	defer remote.Close()
 
-	if err := writeReply(conn, replySuccess); err != nil {
+	if err := writeReply(client, replySuccess); err != nil {
 		return fmt.Errorf("reply: %w", err)
 	}
-	relay(conn, remote)
+	relay(client, remote)
 	return nil
 }
 
@@ -129,34 +119,36 @@ func negotiateAuth(conn net.Conn) error {
 	return errors.New("client offers no username/password method")
 }
 
-// authenticate runs the RFC 1929 username/password subnegotiation. A wrong
-// pair answers a failure status and closes the connection.
-func authenticate(conn net.Conn, cred *Credentials) error {
+// authenticate runs the RFC 1929 username/password subnegotiation against
+// the user store. A wrong pair answers a failure status and closes the
+// connection; the attempted name is reported for the admin log.
+func authenticate(conn net.Conn, store *UserStore) (*User, error) {
 	var head [2]byte // VER ULEN
 	if _, err := io.ReadFull(conn, head[:]); err != nil {
-		return err
+		return nil, err
 	}
 	if head[0] != authVersion {
-		return fmt.Errorf("unsupported auth version %d", head[0])
+		return nil, fmt.Errorf("unsupported auth version %d", head[0])
 	}
 	user := make([]byte, head[1])
 	if _, err := io.ReadFull(conn, user); err != nil {
-		return err
+		return nil, err
 	}
 	var plen [1]byte
 	if _, err := io.ReadFull(conn, plen[:]); err != nil {
-		return err
+		return nil, err
 	}
 	password := make([]byte, plen[0])
 	if _, err := io.ReadFull(conn, password); err != nil {
-		return err
+		return nil, err
 	}
-	if !cred.match(string(user), string(password)) {
+	u, ok := store.Authenticate(string(user), string(password))
+	if !ok {
 		_, _ = conn.Write([]byte{authVersion, authStatusFailure})
-		return errors.New("wrong username or password")
+		return nil, fmt.Errorf("wrong username or password for %q", string(user))
 	}
 	_, err := conn.Write([]byte{authVersion, authStatusSuccess})
-	return err
+	return u, err
 }
 
 // readConnectRequest parses the client request after auth. Only CONNECT is

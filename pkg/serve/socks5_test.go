@@ -62,12 +62,12 @@ func mustRead(t *testing.T, conn net.Conn, want []byte) {
 	}
 }
 
-func startServe(t *testing.T, pool *Pool, cred *Credentials) net.Conn {
+func startServe(t *testing.T, store *UserStore, pool *Pool) net.Conn {
 	t.Helper()
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, pool, cred, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, pool, 5*time.Second)
 	}()
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -76,28 +76,37 @@ func startServe(t *testing.T, pool *Pool, cred *Credentials) net.Conn {
 	return client
 }
 
-func TestServeConn_FullFlowWithAuth(t *testing.T) {
-	pool := quietPool()
-	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
-	client := startServe(t, pool, &Credentials{User: "u", Password: "p"})
-
+func handshakeAndConnect(t *testing.T, client net.Conn, user, pass string) {
+	t.Helper()
 	mustWrite(t, client, []byte{5, 1, 2}) // offer username/password only
 	mustRead(t, client, []byte{5, 2})     // server picks it
-	mustWrite(t, client, []byte{1, 1, 'u', 1, 'p'})
+	mustWrite(t, client, []byte{1, byte(len(user))})
+	mustWrite(t, client, append([]byte(user), byte(len(pass))))
+	mustWrite(t, client, []byte(pass))
 	mustRead(t, client, []byte{1, 0}) // auth ok
 	mustWrite(t, client, append(append([]byte{5, 1, 0, 3, 11}, []byte("example.com")...), 0x01, 0xbb))
 	mustRead(t, client, []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}) // CONNECT ok
+}
+
+func TestServeConn_FullFlowWithAuth(t *testing.T) {
+	store := testStore("u", "p")
+	pool := quietPool()
+	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
+	client := startServe(t, store, pool)
+
+	handshakeAndConnect(t, client, "u", "p")
 	mustWrite(t, client, []byte("hello"))
 	mustRead(t, client, []byte("hello")) // echoed through the relay
 }
 
 func TestServeConn_WrongPasswordRejected(t *testing.T) {
+	store := testStore("u", "p")
 	pool := quietPool()
 	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, pool, &Credentials{User: "u", Password: "p"}, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, pool, 5*time.Second)
 	}()
 
 	mustWrite(t, client, []byte{5, 1, 2})
@@ -110,12 +119,37 @@ func TestServeConn_WrongPasswordRejected(t *testing.T) {
 	_ = client.Close()
 }
 
+// A user created after the server started must authenticate immediately, and
+// a removed user must stop authenticating right away.
+func TestServeConn_UserLifecycleFollowsTheStore(t *testing.T) {
+	store := testStore("seed", "sp")
+	pool := quietPool()
+	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
+
+	if err := store.Add("late", "lp"); err != nil {
+		t.Fatalf("add late user: %v", err)
+	}
+	client := startServe(t, store, pool)
+	handshakeAndConnect(t, client, "late", "lp") // the panel-created user works
+
+	if err := store.Remove("late"); err != nil {
+		t.Fatalf("remove late user: %v", err)
+	}
+	// the live connection of the deleted user drops immediately
+	buf := make([]byte, 1)
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(buf); err == nil {
+		t.Fatal("expected the deleted user's connection to be closed")
+	}
+}
+
 func TestServeConn_NoAuthMethodRejected(t *testing.T) {
+	store := testStore("u", "p")
 	pool := quietPool()
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, pool, &Credentials{User: "u", Password: "p"}, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, pool, 5*time.Second)
 	}()
 
 	mustWrite(t, client, []byte{5, 1, 0}) // only the no-auth method
@@ -127,14 +161,12 @@ func TestServeConn_NoAuthMethodRejected(t *testing.T) {
 }
 
 func TestServeConn_BindRefused(t *testing.T) {
+	store := testStore("u", "p")
 	pool := quietPool()
 	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
-	client := startServe(t, pool, &Credentials{User: "u", Password: "p"})
+	client := startServe(t, store, pool)
 
-	mustWrite(t, client, []byte{5, 1, 2})
-	mustRead(t, client, []byte{5, 2})
-	mustWrite(t, client, []byte{1, 1, 'u', 1, 'p'})
-	mustRead(t, client, []byte{1, 0})
+	handshakeAuthOnly(t, client, "u", "p")
 	// The server rejects BIND without reading the rest of the request, so the
 	// write must not block on the pipe's unconsumed tail (over TCP this is a
 	// plain write that succeeds).
@@ -142,18 +174,39 @@ func TestServeConn_BindRefused(t *testing.T) {
 	mustRead(t, client, []byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0}) // command not supported
 }
 
-func TestCredentials_MatchIsExact(t *testing.T) {
-	cred := &Credentials{User: "u", Password: "p"}
-	if !cred.match("u", "p") {
-		t.Fatal("correct pair must match")
+func handshakeAuthOnly(t *testing.T, client net.Conn, user, pass string) {
+	t.Helper()
+	mustWrite(t, client, []byte{5, 1, 2})
+	mustRead(t, client, []byte{5, 2})
+	mustWrite(t, client, []byte{1, 1, 'u', 1, 'p'})
+	mustRead(t, client, []byte{1, 0})
+}
+
+// Every relayed byte is attributed to the authenticated user.
+func TestServeConn_AccountsTrafficPerUser(t *testing.T) {
+	store := testStore("u", "p")
+	pool := quietPool()
+	pool.nodes = []*Node{{display: "x", dialer: pipeDialer{}}}
+	client, serverSide := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeConn(context.Background(), serverSide, store, pool, 5*time.Second)
+	}()
+
+	handshakeAndConnect(t, client, "u", "p")
+	mustWrite(t, client, []byte("hello"))
+	mustRead(t, client, []byte("hello"))
+	_ = client.Close()
+	<-done
+
+	u, ok := store.Authenticate("u", "p")
+	if !ok {
+		t.Fatal("user vanished")
 	}
-	for _, pair := range [][2]string{{"u", "x"}, {"x", "p"}, {"", ""}} {
-		if cred.match(pair[0], pair[1]) {
-			t.Fatalf("pair %v must not match", pair)
-		}
+	if got := u.in.Load(); got < 5 {
+		t.Fatalf("upload counter = %d, want at least 5", got)
 	}
-	var nilCred *Credentials
-	if nilCred.match("u", "p") {
-		t.Fatal("nil credentials must never match")
+	if got := u.out.Load(); got < 5 {
+		t.Fatalf("download counter = %d, want at least 5", got)
 	}
 }
