@@ -578,6 +578,15 @@ rotates to the next one every minute.
   next node.
 - **Live results:** the server watches the results directory, so a fresh test
   run refreshes the pool as soon as its file appears and grows.
+- **Iranian traffic bypass (direct):** Iranian domains and IP ranges never
+  touch the proxy nodes — those connections leave straight from the server
+  itself. The domain list comes from the canonical `category-ir` of v2fly
+  domain-list-community (the same data `geosite:ir` is built from: the `.ir`
+  TLD, banks, government, shopping, media and dozens of Iranian services) and
+  the IP ranges from APNIC's delegated statistics. Both are cached in `geo/`,
+  refreshed daily, and a failed refresh keeps the previous lists. Per-user
+  traffic accounting still applies. `-geo-dir` (default `geo`) points at the
+  cache directory; an empty value disables the bypass.
 - **Multi-user accounts:** every SOCKS client authenticates with its own
   username/password pair. Accounts live in `serve-users.json` (mode `0600`);
   an older single-credential `serve-auth.txt` is imported as the first
