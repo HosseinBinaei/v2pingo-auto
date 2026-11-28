@@ -87,7 +87,11 @@ func Run(ctx context.Context, opts Options) error {
 
 	go store.FlushLoop(ctx, 10*time.Second)
 	go refreshLoop(ctx, pool, opts, current)
-	go rotateLoop(ctx, pool, opts.Rotate)
+	// rotate <= 0 disables rotation: the pool stays on its best-ranked node
+	// (with the instant dial-failure failover) until the next pool refresh.
+	if opts.Rotate > 0 {
+		go rotateLoop(ctx, pool, opts.Rotate)
+	}
 
 	go func() {
 		<-ctx.Done()

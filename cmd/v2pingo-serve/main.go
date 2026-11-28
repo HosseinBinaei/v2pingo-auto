@@ -25,7 +25,7 @@ func main() {
 	geoDirFlag := flag.String("geo-dir", "geo", "Directory caching the Iran direct-routing lists (domains from v2fly category-ir, IP ranges from APNIC, refreshed daily; empty disables direct routing)")
 	resultsDirFlag := flag.String("results-dir", "results", "Directory with the results_*.jsonl files written by v2pingo runs")
 	topFlag := flag.Int("top", 10, "How many of the fastest measured nodes stay live in the rotation")
-	rotateFlag := flag.Duration("rotate", time.Minute, "How long one node stays active before rotating to the next")
+	rotateFlag := flag.Duration("rotate", time.Minute, "How long one node stays active before rotating to the next (0 = stay on the best node until it fails)")
 	timeoutFlag := flag.Duration("timeout", 15*time.Second, "Per-attempt timeout for dialing through a node")
 	flag.Parse()
 
