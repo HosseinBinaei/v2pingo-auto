@@ -192,22 +192,34 @@ func TestUserStore_FlushLoopPersistsTraffic(t *testing.T) {
 	s.Seed("u", "p")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go s.FlushLoop(ctx, 20*time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		s.FlushLoop(ctx, 20*time.Millisecond)
+		close(done)
+	}()
 
 	u, _ := s.Authenticate("u", "p")
 	u.in.Add(123)
 	u.dirty.Store(true)
 
+	persisted := false
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if s2, err := LoadUserStore(path); err == nil && s2.Count() == 1 {
 			if v := s2.List()[0]; v.In == 123 {
-				return
+				persisted = true
+				break
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("flush loop never persisted the traffic counter")
+	// stop the loop and wait for it, so its final save cannot race the
+	// TempDir cleanup below
+	cancel()
+	<-done
+	if !persisted {
+		t.Fatal("flush loop never persisted the traffic counter")
+	}
 }
 
 func TestUserStore_FilePermissions(t *testing.T) {
