@@ -284,13 +284,13 @@ async function loadPools() {
     let head = '<div class="poolhead"><b>' + esc(p.title) + '</b>'
       + ' <span class="muted">· ' + p.healthy + ' / ' + p.total + ' node(s) healthy</span>';
     head += act
-      ? ' <span class="muted">· active exit <code>' + esc(act.exit || 'measuring…') + '</code></span>'
+      ? ' <span class="muted">· active exit <code>' + esc(act.exit || 'not measured') + '</code></span>'
       : ' <span class="bad">· no live node yet</span>';
     head += '</div>';
     let rows = '';
     nodes.forEach((n, i) => {
       rows += '<tr' + (n.active ? ' class="act"' : '') + '><td>' + (i + 1) + '</td>'
-        + '<td><code>' + esc(n.exit || 'measuring…') + '</code></td>'
+        + '<td><code>' + esc(n.exit || 'not measured') + '</code></td>'
         + '<td class="muted">' + esc(n.display) + (n.bad ? ' <span class="bad">bad</span>' : '') + '</td></tr>';
     });
     box.innerHTML += '<div class="pool">' + head
