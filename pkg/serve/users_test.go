@@ -62,8 +62,11 @@ func TestUserStore_AddRemoveList(t *testing.T) {
 	if err := s.Add("ok-name.1_x", "p"); err != nil {
 		t.Fatalf("valid name rejected: %v", err)
 	}
-	if s.Count() != 3 {
-		t.Fatalf("expected 3 users, got %d", s.Count())
+	if err := s.AddTo("pooled", "p", PoolNonUS); err != nil {
+		t.Fatalf("add to the non-US pool: %v", err)
+	}
+	if s.Count() != 4 {
+		t.Fatalf("expected 4 users, got %d", s.Count())
 	}
 	if err := s.Remove("bob"); err != nil {
 		t.Fatalf("remove bob: %v", err)
@@ -180,6 +183,55 @@ func TestUserStore_PersistenceRoundtrip(t *testing.T) {
 	}
 	if view == nil || view.In != 1000 || view.Out != 5000 {
 		t.Fatalf("counters did not survive the roundtrip: %+v", view)
+	}
+}
+
+// The pool of an account survives a restart, and an unknown pool is refused.
+func TestUserStore_PoolRoundtrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "users.json")
+	s, err := LoadUserStore(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	s.Seed("seed", "sp")
+	if err := s.AddTo("bob", "bp", "non-us"); err != nil {
+		t.Fatalf("add non-US user: %v", err)
+	}
+	if err := s.AddTo("mars", "mp", "mars"); err == nil {
+		t.Fatal("an unknown pool must be refused")
+	}
+
+	s2, err := LoadUserStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	pools := make(map[string]string)
+	for _, v := range s2.List() {
+		pools[v.Name] = v.Pool
+	}
+	if pools["bob"] != PoolNonUS {
+		t.Fatalf("bob pool = %q, want %q", pools["bob"], PoolNonUS)
+	}
+	if pools["seed"] != PoolDefault {
+		t.Fatalf("seed pool = %q, want %q", pools["seed"], PoolDefault)
+	}
+}
+
+// A users file written before pools existed keeps working: its accounts land
+// in the default pool.
+func TestUserStore_LegacyUserGetsDefaultPool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "users.json")
+	legacy := `{"users":[{"name":"old","pass":"op","created":"2026-01-01T00:00:00Z","in":10,"out":20}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy store: %v", err)
+	}
+	s, err := LoadUserStore(path)
+	if err != nil {
+		t.Fatalf("load legacy: %v", err)
+	}
+	u, ok := s.Authenticate("old", "op")
+	if !ok || u.Pool != PoolDefault {
+		t.Fatalf("legacy user pool = %q (authenticated %v), want %q", u.Pool, ok, PoolDefault)
 	}
 }
 

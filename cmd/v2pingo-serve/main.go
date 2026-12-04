@@ -27,6 +27,8 @@ func main() {
 	topFlag := flag.Int("top", 10, "How many of the fastest measured nodes stay live in the rotation")
 	rotateFlag := flag.Duration("rotate", time.Minute, "How long one node stays active before rotating to the next (0 = stay on the best node until it fails)")
 	timeoutFlag := flag.Duration("timeout", 15*time.Second, "Per-attempt timeout for dialing through a node")
+	nonUSFlag := flag.Bool("nonus-pool", true, "Serve the second pool next to the default one: only nodes whose IP is outside the United States (the panel binds each account to a pool)")
+	geoFileFlag := flag.String("geo-file", "us-ip-ranges.txt", "File that caches the US IP ranges the non-US pool is built from (downloaded on first start)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -44,6 +46,8 @@ func main() {
 		Top:         *topFlag,
 		Rotate:      *rotateFlag,
 		DialTimeout: *timeoutFlag,
+		NonUSPool:   *nonUSFlag,
+		GeoFile:     *geoFileFlag,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)

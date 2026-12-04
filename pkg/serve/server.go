@@ -23,19 +23,45 @@ type Options struct {
 	AuthFile    string        // file that stores the seed user:pass pair (created on first start)
 	User        string        // explicit override of the stored seed username (empty = stored/generated)
 	Password    string        // explicit override of the stored seed password (empty = stored/generated)
-	UsersFile   string        // JSON file holding every SOCKS user, password and traffic counter
+	UsersFile   string        // JSON file holding every SOCKS user, password, pool and traffic counter
 	PanelFile   string        // JSON file holding the admin panel login and its secret URL path
 	DestProbe   bool          // route every destination through the node measured fastest for it
 	ResultsDir  string        // directory holding the results_*.jsonl files written by v2pingo runs
 	Top         int           // how many of the fastest measured nodes stay live in the rotation
 	Rotate      time.Duration // how long one node stays active before rotating
 	DialTimeout time.Duration // per-attempt timeout for dialing through a node
+	NonUSPool   bool          // serve the second pool (only nodes whose IP is outside the United States)
+	GeoFile     string        // cache file of the US IP ranges the non-US pool is built from
+}
+
+// poolTarget is one live pool of the server plus the filter that decides
+// which results entries may join it (nil = every entry).
+type poolTarget struct {
+	pool     *Pool
+	selector *DestSelector
+	filter   nodeFilter
+}
+
+// newPoolTarget builds a pool, its per-destination selector (when enabled)
+// and its entry filter.
+func newPoolTarget(name string, opts Options, filter nodeFilter) poolTarget {
+	pool := &Pool{Name: name}
+	t := poolTarget{pool: pool, filter: filter}
+	if opts.DestProbe {
+		t.selector = NewDestSelector(pool)
+	}
+	return t
 }
 
 // Run starts the SOCKS5 listener and the background pool loops and blocks
 // until ctx is cancelled or the listener fails. The same port carries the
 // admin panel: a connection whose first byte is 0x05 is SOCKS5, anything
 // else is plain HTTP and lands on the panel handler.
+//
+// Every account belongs to one pool and each pool is built, rotated and
+// refreshed on its own: the default pool keeps every healthy node, the non-US
+// pool keeps only nodes whose IP is outside the United States. Users of both
+// pools are served at the same time without affecting each other.
 func Run(ctx context.Context, opts Options) error {
 	store, err := LoadUserStore(opts.UsersFile)
 	if err != nil {
@@ -57,35 +83,47 @@ func Run(ctx context.Context, opts Options) error {
 	log.Printf("admin panel: http://<this-server>:%d/%s — admin user %s (config in %s)",
 		opts.Port, panel.Path, panel.User, opts.PanelFile)
 
-	pool := &Pool{}
-	current := newestResults(opts.ResultsDir)
-	if current != "" {
-		refreshPool(pool, current, opts.Top)
+	pools := NewPoolSet()
+	targets := []poolTarget{newPoolTarget(PoolDefault, opts, nil)}
+	if opts.NonUSPool {
+		geo := LoadGeoFilter(opts.GeoFile)
+		targets = append(targets, newPoolTarget(PoolNonUS, opts, geo.AllowNonUS))
 	} else {
-		log.Printf("no results_*.jsonl in %s yet — waiting for the first v2pingo run", opts.ResultsDir)
+		log.Printf("the non-US pool is disabled (-nonus-pool=false)")
+	}
+	for _, t := range targets {
+		pools.Add(t.pool.Name, t.pool, t.selector)
+	}
+	if opts.DestProbe {
+		log.Printf("adaptive per-destination node selection active (first visit of a site probes the pool)")
 	}
 
-	// Adaptive per-destination routing: every site is measured against the
-	// live nodes on its first visit and rides the fastest one from then on.
-	var selector *DestSelector
-	if opts.DestProbe {
-		selector = NewDestSelector(pool)
-		log.Printf("adaptive per-destination node selection active (first visit of a site probes the pool)")
+	current := newestResults(opts.ResultsDir)
+	if current != "" {
+		for _, t := range targets {
+			refreshPool(t, current, opts.Top)
+		}
+	} else {
+		log.Printf("no results_*.jsonl in %s yet — waiting for the first v2pingo run", opts.ResultsDir)
 	}
 
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.Port))
 	if err != nil {
 		return fmt.Errorf("listen on :%d: %w", opts.Port, err)
 	}
-	_, healthy, total := pool.Stats()
-	log.Printf("ready: %d node(s) in rotation, %d healthy", total, healthy)
+	for _, t := range targets {
+		_, healthy, total := t.pool.Stats()
+		log.Printf("pool %s ready: %d node(s) in rotation, %d healthy — %s", t.pool.Name, total, healthy, poolTitle(t.pool.Name))
+	}
 
 	go store.FlushLoop(ctx, 10*time.Second)
-	go refreshLoop(ctx, pool, opts, current)
-	// rotate <= 0 disables rotation: the pool stays on its best-ranked node
-	// (with the instant dial-failure failover) until the next pool refresh.
+	go refreshLoop(ctx, targets, opts, current)
+	// rotate <= 0 disables rotation: every pool stays on its best-ranked node
+	// (with the instant dial-failure failover) until the next refresh.
 	if opts.Rotate > 0 {
-		go rotateLoop(ctx, pool, opts.Rotate)
+		for _, t := range targets {
+			go rotateLoop(ctx, t.pool, opts.Rotate)
+		}
 	}
 
 	go func() {
@@ -93,24 +131,26 @@ func Run(ctx context.Context, opts Options) error {
 		_ = listener.Close()
 	}()
 
-	panelHandler := newPanelHandler(panel, store)
+	panelHandler := newPanelHandler(panel, store, pools.Names())
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				pool.Close()
+				for _, t := range targets {
+					t.pool.Close()
+				}
 				return nil
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		go handleConn(ctx, conn, store, pool, panelHandler, selector, opts.DialTimeout)
+		go handleConn(ctx, conn, store, pools, panelHandler, opts.DialTimeout)
 	}
 }
 
 // handleConn sniffs the first byte and routes the connection: 0x05 starts a
 // SOCKS5 handshake, anything else is served as plain HTTP by the admin
 // panel. Nothing else on this port is reachable from the internet.
-func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, panel http.Handler, selector *DestSelector, dialTimeout time.Duration) {
+func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pools *PoolSet, panel http.Handler, dialTimeout time.Duration) {
 	pc := &prefixConn{Conn: conn}
 	var head [1]byte
 	// both protocols send their first byte immediately; the deadline only
@@ -124,7 +164,7 @@ func handleConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool
 	_ = conn.SetReadDeadline(time.Time{})
 	pc.prefix = head[:n]
 	if head[0] == socksVersion {
-		if err := ServeConn(ctx, pc, store, pool, selector, dialTimeout); err != nil {
+		if err := ServeConn(ctx, pc, store, pools, dialTimeout); err != nil {
 			log.Printf("%s: %v", conn.RemoteAddr(), err)
 		}
 		return
@@ -167,10 +207,10 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-// refreshLoop watches the results directory and rebuilds the pool whenever a
-// results file appears or grows — a v2pingo run appends per batch, so the
-// pool improves while the run is still going.
-func refreshLoop(ctx context.Context, pool *Pool, opts Options, current string) {
+// refreshLoop watches the results directory and rebuilds every pool whenever
+// a results file appears or grows — a v2pingo run appends per batch, so the
+// pools improve while the run is still going.
+func refreshLoop(ctx context.Context, targets []poolTarget, opts Options, current string) {
 	var lastSize int64
 	if current != "" {
 		if fi, err := os.Stat(current); err == nil {
@@ -197,11 +237,13 @@ func refreshLoop(ctx context.Context, pool *Pool, opts Options, current string) 
 			continue
 		}
 		current, lastSize = path, fi.Size()
-		refreshPool(pool, path, opts.Top)
+		for _, t := range targets {
+			refreshPool(t, path, opts.Top)
+		}
 	}
 }
 
-// rotateLoop advances the active node every rotate interval.
+// rotateLoop advances the active node of one pool every rotate interval.
 func rotateLoop(ctx context.Context, pool *Pool, every time.Duration) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
@@ -212,14 +254,15 @@ func rotateLoop(ctx context.Context, pool *Pool, every time.Duration) {
 		case <-ticker.C:
 		}
 		if display, pos, size := pool.Rotate(); display != "" {
-			log.Printf("rotation: node %d/%d — %s", pos, size, display)
+			log.Printf("rotation (%s): node %d/%d — %s", pool.label(), pos, size, display)
 		}
 	}
 }
 
-// refreshPool loads path, selects the fastest entries and swaps the live
-// pool. A file with no usable entries keeps the current pool untouched.
-func refreshPool(pool *Pool, path string, top int) {
+// refreshPool loads path, selects the fastest entries the pool's filter
+// allows and swaps the live pool. A file with no usable entries keeps the
+// current pool untouched.
+func refreshPool(t poolTarget, path string, top int) {
 	entries, err := loadEntries(path)
 	if err != nil {
 		log.Printf("warn: reading %s: %v — keeping the current pool", filepath.Base(path), err)
@@ -229,15 +272,24 @@ func refreshPool(pool *Pool, path string, top int) {
 		log.Printf("warn: %s has no healthy entries — keeping the current pool", filepath.Base(path))
 		return
 	}
-	nodes := buildNodes(SelectEntries(entries, top), func(format string, args ...any) {
-		log.Printf("warn: "+format, args...)
-	})
-	if len(nodes) == 0 {
-		log.Printf("warn: none of the top entries could start — keeping the current pool")
+	warnf := func(format string, args ...any) {
+		log.Printf("warn: pool "+t.pool.Name+": "+format, args...)
+	}
+	chosen, rejected := filterEntries(SelectEntries(entries, 0), top, t.filter, warnf)
+	if rejected > 0 {
+		log.Printf("pool %s: %d of the fastest entries left out by the pool filter", t.pool.Name, rejected)
+	}
+	if len(chosen) == 0 {
+		log.Printf("warn: pool %s: no entry is allowed into this pool — waiting for the next test run", t.pool.Name)
 		return
 	}
-	pool.Replace(nodes, 5*time.Minute)
-	log.Printf("pool refreshed from %s: %d node(s) in rotation", filepath.Base(path), len(nodes))
+	nodes := buildNodes(chosen, warnf)
+	if len(nodes) == 0 {
+		log.Printf("warn: pool %s: none of the top entries could start — keeping the current pool", t.pool.Name)
+		return
+	}
+	t.pool.Replace(nodes, 5*time.Minute)
+	log.Printf("pool %s refreshed from %s: %d node(s) in rotation", t.pool.Name, filepath.Base(path), len(nodes))
 }
 
 // newestResults returns the newest results_*.jsonl file in dir, or "".

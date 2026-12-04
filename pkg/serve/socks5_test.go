@@ -11,6 +11,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // pipeDialer returns the remote end of an in-memory pipe pair and echoes
@@ -62,12 +63,27 @@ func mustRead(t *testing.T, conn net.Conn, want []byte) {
 	}
 }
 
+// poolSetWith is the pool set of a one-pool server, the shape every single
+// pool test needs.
+func poolSetWith(pool *Pool, selector *DestSelector) *PoolSet {
+	set := NewPoolSet()
+	set.Add(PoolDefault, pool, selector)
+	return set
+}
+
+// poolWith builds a live pool holding one node with the given dialer.
+func poolWith(dialer N.Dialer) *Pool {
+	pool := quietPool()
+	pool.nodes = []*Node{{display: "n", dialer: dialer}}
+	return pool
+}
+
 func startServe(t *testing.T, store *UserStore, pool *Pool) net.Conn {
 	t.Helper()
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, store, pool, nil, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, poolSetWith(pool, nil), 5*time.Second)
 	}()
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -106,7 +122,7 @@ func TestServeConn_WrongPasswordRejected(t *testing.T) {
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, store, pool, nil, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, poolSetWith(pool, nil), 5*time.Second)
 	}()
 
 	mustWrite(t, client, []byte{5, 1, 2})
@@ -149,7 +165,7 @@ func TestServeConn_NoAuthMethodRejected(t *testing.T) {
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, store, pool, nil, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, poolSetWith(pool, nil), 5*time.Second)
 	}()
 
 	mustWrite(t, client, []byte{5, 1, 0}) // only the no-auth method
@@ -178,7 +194,9 @@ func handshakeAuthOnly(t *testing.T, client net.Conn, user, pass string) {
 	t.Helper()
 	mustWrite(t, client, []byte{5, 1, 2})
 	mustRead(t, client, []byte{5, 2})
-	mustWrite(t, client, []byte{1, 1, 'u', 1, 'p'})
+	mustWrite(t, client, []byte{1, byte(len(user))})
+	mustWrite(t, client, append([]byte(user), byte(len(pass))))
+	mustWrite(t, client, []byte(pass))
 	mustRead(t, client, []byte{1, 0})
 }
 
@@ -190,7 +208,7 @@ func TestServeConn_AccountsTrafficPerUser(t *testing.T) {
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, store, pool, nil, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, poolSetWith(pool, nil), 5*time.Second)
 	}()
 
 	handshakeAndConnect(t, client, "u", "p")
@@ -225,7 +243,7 @@ func TestServeConn_SelectorFallbackToPool(t *testing.T) {
 	client, serverSide := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeConn(context.Background(), serverSide, store, pool, selector, 5*time.Second)
+		done <- ServeConn(context.Background(), serverSide, store, poolSetWith(pool, selector), 5*time.Second)
 	}()
 
 	handshakeAndConnect(t, client, "u", "p")
@@ -233,4 +251,91 @@ func TestServeConn_SelectorFallbackToPool(t *testing.T) {
 	mustRead(t, client, []byte("hello")) // relay still works through the pool
 	_ = client.Close()
 	<-done
+}
+
+// tagDialer answers every dial with a connection that starts by sending tag,
+// so a test can tell which pool's node served the session.
+type tagDialer struct{ tag string }
+
+func (d tagDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		if _, err := server.Write([]byte(d.tag)); err != nil {
+			return
+		}
+		buf := make([]byte, 4096)
+		for {
+			n, err := server.Read(buf)
+			if n > 0 {
+				if _, werr := server.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return client, nil
+}
+
+func (d tagDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("ListenPacket is not used by the relay")
+}
+
+// Each account rides the pool it was created for, and two accounts of two
+// pools are served at the same time without touching each other.
+func TestServeConn_EachUserRidesItsOwnPool(t *testing.T) {
+	store := testStore("d", "dp")
+	if err := store.AddTo("n", "np", PoolNonUS); err != nil {
+		t.Fatalf("add non-US user: %v", err)
+	}
+	pools := NewPoolSet()
+	pools.Add(PoolDefault, poolWith(tagDialer{tag: "D"}), nil)
+	pools.Add(PoolNonUS, poolWith(tagDialer{tag: "N"}), nil)
+
+	defaultClient, defaultServer := net.Pipe()
+	nonUSClient, nonUSServer := net.Pipe()
+	done := make(chan error, 2)
+	go func() { done <- ServeConn(context.Background(), defaultServer, store, pools, 5*time.Second) }()
+	go func() { done <- ServeConn(context.Background(), nonUSServer, store, pools, 5*time.Second) }()
+	t.Cleanup(func() {
+		_ = defaultClient.Close()
+		_ = nonUSClient.Close()
+		<-done
+		<-done
+	})
+
+	handshakeAndConnect(t, defaultClient, "d", "dp")
+	handshakeAndConnect(t, nonUSClient, "n", "np")
+
+	// the first byte each client receives comes from its own pool's node
+	mustRead(t, defaultClient, []byte("D"))
+	mustRead(t, nonUSClient, []byte("N"))
+}
+
+// A user of a pool this server does not serve is refused; it is never
+// silently routed through another pool.
+func TestServeConn_UnservedPoolIsRefused(t *testing.T) {
+	store := testStore("u", "p")
+	if err := store.AddTo("n", "np", PoolNonUS); err != nil {
+		t.Fatalf("add non-US user: %v", err)
+	}
+	pools := NewPoolSet()
+	pools.Add(PoolDefault, poolWith(tagDialer{tag: "D"}), nil)
+
+	client, serverSide := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeConn(context.Background(), serverSide, store, pools, 5*time.Second)
+	}()
+
+	handshakeAuthOnly(t, client, "n", "np")
+	mustWrite(t, client, append(append([]byte{5, 1, 0, 3, 11}, []byte("example.com")...), 0x01, 0xbb))
+	mustRead(t, client, []byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0}) // general failure
+	if err := <-done; err == nil || !strings.Contains(err.Error(), PoolNonUS) {
+		t.Fatalf("expected the non-US pool refusal, got %v", err)
+	}
+	_ = client.Close()
 }

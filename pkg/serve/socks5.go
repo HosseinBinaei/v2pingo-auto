@@ -43,11 +43,11 @@ var (
 // ServeConn runs the full SOCKS5 lifecycle for one client connection: method
 // negotiation (username/password auth only), RFC 1929 subnegotiation against
 // the user store, a CONNECT request, and the bidirectional relay through the
-// pool with per-user traffic counting. With a selector, every destination is
-// routed through the node measured fastest for it. The connection is always
-// closed. Returned errors are one-line reasons suitable for the daemon log; a
-// nil return means the relay ended normally.
-func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool, selector *DestSelector, dialTimeout time.Duration) error {
+// pool of the authenticated user with per-user traffic counting. With a
+// selector, every destination is routed through the node measured fastest for
+// it. The connection is always closed. Returned errors are one-line reasons
+// suitable for the daemon log; a nil return means the relay ended normally.
+func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pools *PoolSet, dialTimeout time.Duration) error {
 	defer conn.Close()
 
 	if err := negotiateAuth(conn); err != nil {
@@ -79,6 +79,14 @@ func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool,
 
 	destination := M.ParseSocksaddr(net.JoinHostPort(host, strconv.Itoa(int(port))))
 
+	// the account's pool decides which live nodes serve this session; an
+	// unknown pool is refused instead of being served by another one
+	pool, selector, err := pools.Lookup(u.Pool)
+	if err != nil {
+		_ = writeReply(client, replyGeneralFailure)
+		return fmt.Errorf("user %s: %w", u.Name, err)
+	}
+
 	// Adaptive per-destination routing: the selector measures every live node
 	// against this destination and caches the fastest one per host, so each
 	// site rides its own best node. A pick or pick-dial failure falls back to
@@ -100,7 +108,7 @@ func ServeConn(ctx context.Context, conn net.Conn, store *UserStore, pool *Pool,
 	remote, err := pool.DialContext(ctx, "tcp", destination, dialTimeout)
 	if err != nil {
 		_ = writeReply(client, replyGeneralFailure)
-		return fmt.Errorf("dial %s:%d: %w", host, port, err)
+		return fmt.Errorf("dial %s:%d through pool %s: %w", host, port, pool.label(), err)
 	}
 	defer remote.Close()
 

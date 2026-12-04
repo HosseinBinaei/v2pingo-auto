@@ -22,7 +22,7 @@ func newTestPanel(t *testing.T) (http.Handler, *UserStore) {
 	t.Helper()
 	store := testStore("seed", "sp")
 	cfg := PanelConfig{User: "admin", Pass: "panel-pass", Path: "s3cr3tpath", Port: 1080}
-	return newPanelHandler(cfg, store), store
+	return newPanelHandler(cfg, store, []string{PoolDefault, PoolNonUS}), store
 }
 
 // Outside the secret path the panel does not exist at all — no hint, just 404.
@@ -110,5 +110,77 @@ func TestPanel_CreateListDeleteUsers(t *testing.T) {
 	// unknown API route under the panel → 404
 	if rec := panelRequest(h, http.MethodGet, "/s3cr3tpath/api/nope", auth, ""); rec.Code != http.StatusNotFound {
 		t.Fatal("unknown api route must 404")
+	}
+}
+
+// The create form asks for the pool, the account is bound to it and the panel
+// reports it back; an unknown pool is refused.
+func TestPanel_CreatesUserInChosenPool(t *testing.T) {
+	h, store := newTestPanel(t)
+	auth := "admin:panel-pass"
+
+	rec := panelRequest(h, http.MethodPost, "/s3cr3tpath/api/users", auth, `{"name":"nu","pass":"nup","pool":"nonus"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create in the non-US pool = %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	u, ok := store.Authenticate("nu", "nup")
+	if !ok || u.Pool != PoolNonUS {
+		t.Fatalf("created user pool = %q (authenticated %v), want %q", u.Pool, ok, PoolNonUS)
+	}
+
+	// no pool in the request means the default pool
+	if rec := panelRequest(h, http.MethodPost, "/s3cr3tpath/api/users", auth, `{"name":"du","pass":"dup"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create in the default pool = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if u, _ := store.Authenticate("du", "dup"); u.Pool != PoolDefault {
+		t.Fatalf("default pool user = %q, want %q", u.Pool, PoolDefault)
+	}
+
+	if rec := panelRequest(h, http.MethodPost, "/s3cr3tpath/api/users", auth, `{"name":"x","pass":"p","pool":"mars"}`); rec.Code != http.StatusBadRequest {
+		t.Fatal("an unknown pool must be rejected")
+	}
+
+	// the list carries the pool so the admin sees where each account connects
+	rec = panelRequest(h, http.MethodGet, "/s3cr3tpath/api/users", auth, "")
+	var users []UserView
+	if err := json.Unmarshal(rec.Body.Bytes(), &users); err != nil {
+		t.Fatalf("list is not JSON: %v", err)
+	}
+	found := false
+	for _, v := range users {
+		if v.Name == "nu" && v.Pool == PoolNonUS {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the list does not report the user's pool: %+v", users)
+	}
+
+	// and the page offers both pools
+	page := panelRequest(h, http.MethodGet, "/s3cr3tpath", auth, "").Body.String()
+	for _, want := range []string{`<select name="pool">`, `value="` + PoolDefault + `"`, `value="` + PoolNonUS + `"`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("panel page is missing %q", want)
+		}
+	}
+}
+
+// A pool this server does not serve is refused at creation time, so the admin
+// never hands out credentials that cannot connect.
+func TestPanel_RefusesUnservedPool(t *testing.T) {
+	store := testStore("seed", "sp")
+	cfg := PanelConfig{User: "admin", Pass: "panel-pass", Path: "s3cr3tpath", Port: 1080}
+	h := newPanelHandler(cfg, store, []string{PoolDefault})
+
+	rec := panelRequest(h, http.MethodPost, "/s3cr3tpath/api/users", "admin:panel-pass", `{"name":"nu","pass":"p","pool":"nonus"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unserved pool create = %d, want 400", rec.Code)
+	}
+	if _, ok := store.Authenticate("nu", "p"); ok {
+		t.Fatal("the refused user must not exist")
+	}
+	page := panelRequest(h, http.MethodGet, "/s3cr3tpath", "admin:panel-pass", "").Body.String()
+	if strings.Contains(page, `value="`+PoolNonUS+`"`) {
+		t.Fatal("the form must not offer a pool the server does not serve")
 	}
 }

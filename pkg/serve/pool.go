@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"sort"
 	"sync"
@@ -83,6 +84,8 @@ func buildNodes(entries []reporter.ResultEntry, warn func(format string, args ..
 // immediately: a node whose dial fails is marked bad and every later attempt
 // skips it until the next pool refresh builds a fresh pool.
 type Pool struct {
+	// Name identifies the pool in logs (PoolDefault, PoolNonUS, ...).
+	Name   string
 	mu     sync.Mutex
 	nodes  []*Node
 	active int
@@ -91,12 +94,107 @@ type Pool struct {
 	Warn func(format string, args ...any)
 }
 
+// label names the pool in log lines.
+func (p *Pool) label() string {
+	if p.Name == "" {
+		return PoolDefault
+	}
+	return p.Name
+}
+
 func (p *Pool) warnf(format string, args ...any) {
+	format = "pool " + p.label() + ": " + format
 	if p.Warn != nil {
 		p.Warn(format, args...)
 		return
 	}
 	log.Printf(format, args...)
+}
+
+// nodeFilter reports whether an entry's host may join a pool. An error means
+// the host could not be classified, which keeps the entry out of the pool.
+type nodeFilter func(host string) (bool, error)
+
+const (
+	// filterWorkers bounds the concurrent host classifications of one build:
+	// a domain host costs a DNS lookup, so they run in parallel.
+	filterWorkers = 16
+	// filterScanFactor is how many ranked entries per wanted node are
+	// classified at most (with the default top of 10 that is 200 lookups),
+	// so a pool made of mostly rejected nodes never spends minutes on it.
+	filterScanFactor = 20
+)
+
+// scanLimit is the largest number of ranked entries one build may classify.
+func scanLimit(top int) int {
+	if top <= 0 {
+		return math.MaxInt
+	}
+	if limit := top * filterScanFactor; limit > 200 {
+		return limit
+	}
+	return 200
+}
+
+// filterEntries walks the ranked entries and returns the ones the filter
+// allows, in ranking order, up to top (0 caps nothing). A rejected entry is
+// skipped silently, an entry that cannot be classified is left out and
+// reported once, together with how many were reported.
+func filterEntries(entries []reporter.ResultEntry, top int, filter nodeFilter, warn func(format string, args ...any)) (chosen []reporter.ResultEntry, rejected int) {
+	if filter == nil {
+		if top > 0 && len(entries) > top {
+			return entries[:top], 0
+		}
+		return entries, 0
+	}
+	scan := len(entries)
+	if limit := scanLimit(top); scan > limit {
+		scan = limit
+	}
+	candidates := entries[:scan]
+
+	type verdict struct {
+		ok  bool
+		err error
+	}
+	verdicts := make([]verdict, scan)
+	sem := make(chan struct{}, filterWorkers)
+	var wg sync.WaitGroup
+	for i := range candidates {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ok, err := filter(candidates[i].Host)
+			verdicts[i] = verdict{ok: ok, err: err}
+		}(i)
+	}
+	wg.Wait()
+
+	failures, firstErr := 0, error(nil)
+	for i, e := range candidates {
+		v := verdicts[i]
+		if v.err != nil {
+			failures++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s %s:%d: %w", e.Protocol, e.Host, e.Port, v.err)
+			}
+			continue
+		}
+		if !v.ok {
+			rejected++
+			continue
+		}
+		chosen = append(chosen, e)
+		if top > 0 && len(chosen) >= top {
+			break
+		}
+	}
+	if failures > 0 && warn != nil {
+		warn("skip %d entr(ies) that could not be classified (first: %v)", failures, firstErr)
+	}
+	return chosen, rejected
 }
 
 // DialContext dials destination through the active node with its own timeout

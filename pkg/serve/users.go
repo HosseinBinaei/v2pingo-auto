@@ -14,11 +14,13 @@ import (
 	"time"
 )
 
-// User is one SOCKS5 account: its password and its lifetime traffic. The
-// byte counters are atomics because every relayed byte updates them.
+// User is one SOCKS5 account: its password, the pool that serves its traffic
+// and its lifetime traffic. The byte counters are atomics because every
+// relayed byte updates them.
 type User struct {
 	Name    string `json:"name"`
 	Pass    string `json:"pass"`
+	Pool    string `json:"pool,omitempty"`
 	Created string `json:"created"`
 	In      int64  `json:"in"`
 	Out     int64  `json:"out"`
@@ -33,6 +35,7 @@ type User struct {
 type UserView struct {
 	Name    string `json:"name"`
 	Pass    string `json:"pass"`
+	Pool    string `json:"pool"`
 	Created string `json:"created"`
 	In      int64  `json:"in"`
 	Out     int64  `json:"out"`
@@ -70,6 +73,13 @@ func LoadUserStore(path string) (*UserStore, error) {
 		return nil, fmt.Errorf("failed to parse users file %s: %w", path, err)
 	}
 	for _, u := range f.Users {
+		// an account written before pools existed belongs to the default one
+		if pool, err := ParsePoolName(u.Pool); err == nil {
+			u.Pool = pool
+		} else {
+			log.Printf("warn: user %s: %v — using the %s pool", u.Name, err, PoolDefault)
+			u.Pool = PoolDefault
+		}
 		u.in.Store(u.In)
 		u.out.Store(u.Out)
 		u.conns = make(map[*countingConn]struct{})
@@ -86,7 +96,7 @@ func (s *UserStore) Seed(name, pass string) bool {
 	if len(s.users) > 0 || name == "" || pass == "" {
 		return false
 	}
-	s.addLocked(name, pass)
+	s.addLocked(name, pass, PoolDefault)
 	_ = s.saveLocked()
 	return true
 }
@@ -105,8 +115,18 @@ func (s *UserStore) Authenticate(name, pass string) (*User, bool) {
 	return u, true
 }
 
-// Add creates a SOCKS user; it is immediately usable.
+// Add creates a SOCKS user in the default pool; it is immediately usable.
 func (s *UserStore) Add(name, pass string) error {
+	return s.AddTo(name, pass, PoolDefault)
+}
+
+// AddTo creates a SOCKS user bound to a pool; it is immediately usable. The
+// pool decides which live nodes serve that user's traffic.
+func (s *UserStore) AddTo(name, pass, pool string) error {
+	pool, err := ParsePoolName(pool)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.users[name]; exists {
@@ -118,14 +138,15 @@ func (s *UserStore) Add(name, pass string) error {
 	if len(pass) < 1 || len(pass) > 128 {
 		return fmt.Errorf("password length must be 1-128 characters")
 	}
-	s.addLocked(name, pass)
+	s.addLocked(name, pass, pool)
 	return s.saveLocked()
 }
 
-func (s *UserStore) addLocked(name, pass string) {
+func (s *UserStore) addLocked(name, pass, pool string) {
 	s.users[name] = &User{
 		Name:    name,
 		Pass:    pass,
+		Pool:    pool,
 		Created: time.Now().UTC().Format(time.RFC3339),
 		conns:   make(map[*countingConn]struct{}),
 	}
@@ -156,6 +177,7 @@ func (s *UserStore) List() []UserView {
 		out = append(out, UserView{
 			Name:    u.Name,
 			Pass:    u.Pass,
+			Pool:    u.Pool,
 			Created: u.Created,
 			In:      u.in.Load(),
 			Out:     u.out.Load(),

@@ -594,15 +594,30 @@ rotates to the next one every minute.
   username/password pair. Accounts live in `serve-users.json` (mode `0600`);
   an older single-credential `serve-auth.txt` is imported as the first
   account on upgrade.
+- **Two pools, chosen per account:** every account is created into one of two
+  pools. The **default** pool keeps every healthy node; the **non-US** pool
+  keeps only the nodes whose IP is outside the United States, so an account
+  created in it never connects through a US IP. Both pools are built from the
+  same results file and rank, rotate, fail over and probe per destination
+  exactly the same way; they run side by side, so accounts of the two pools
+  can be online at the same time without affecting each other. A node's
+  country comes from its host: an IP literal is checked directly and a domain
+  is resolved (any US address makes it US). The US ranges are the aggregated
+  per-country blocks of [ipverse](https://github.com/ipverse/country-ip-blocks),
+  cached in `us-ip-ranges.txt` and refreshed when older than a week; a node
+  that cannot be classified stays out of the non-US pool. Disable the second
+  pool with `-nonus-pool=false`.
 - **Admin web panel:** the same port also serves a small management panel —
   a connection whose first byte is `0x05` is SOCKS5, anything else is HTTP.
   The panel lives under a secret random URL path (e.g.
   `http://<server-ip>:1080/<random-path>/`), is protected by an admin
-  username/password pair, and shows every account with its uploaded and
-  downloaded bytes; accounts can be created and deleted live. Deleting an
-  account drops its open connections immediately, so it is truly revoked;
-  creating one makes it usable instantly. The panel login and its secret path
-  are generated on first start and stored in `panel.json` (mode `0600`).
+  username/password pair, and shows every account with its pool, uploaded and
+  downloaded bytes; accounts can be created and deleted live. The create form
+  asks which pool the account belongs to, so the credentials an admin hands
+  out connect to the chosen pool only. Deleting an account drops its open
+  connections immediately, so it is truly revoked; creating one makes it
+  usable instantly. The panel login and its secret path are generated on
+  first start and stored in `panel.json` (mode `0600`).
 
 ### Server deployment (Ubuntu, systemd)
 

@@ -3,8 +3,10 @@ package serve
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,6 +70,89 @@ func TestSelectEntries_RanksBySpeedFirst(t *testing.T) {
 	got := SelectEntries(entries, 2)
 	if got[0].Link != "slow-ping-fat-pipe" {
 		t.Fatalf("speed must dominate the ranking: %+v", got)
+	}
+}
+
+// The pool filter keeps the ranking order, drops the rejected entries and
+// honours the top cap.
+func TestFilterEntries_KeepsRankOrderAndCaps(t *testing.T) {
+	entries := []reporter.ResultEntry{
+		{Link: "a", Host: "us1.example", Protocol: "vless", Port: 443},
+		{Link: "b", Host: "eu.example", Protocol: "vless", Port: 443},
+		{Link: "c", Host: "us2.example", Protocol: "vless", Port: 443},
+		{Link: "d", Host: "ap.example", Protocol: "vless", Port: 443},
+	}
+	filter := func(host string) (bool, error) { return !strings.HasPrefix(host, "us"), nil }
+
+	chosen, rejected := filterEntries(entries, 1, filter, nil)
+	if len(chosen) != 1 || chosen[0].Link != "b" {
+		t.Fatalf("top-1 selection = %+v", chosen)
+	}
+	if rejected != 1 {
+		t.Fatalf("rejected = %d, want 1", rejected)
+	}
+
+	all, rejected := filterEntries(entries, 0, filter, nil)
+	if len(all) != 2 || all[0].Link != "b" || all[1].Link != "d" {
+		t.Fatalf("uncapped selection = %+v", all)
+	}
+	if rejected != 2 {
+		t.Fatalf("rejected = %d, want 2", rejected)
+	}
+}
+
+// Without a filter the entries are only capped.
+func TestFilterEntries_NoFilterCaps(t *testing.T) {
+	entries := []reporter.ResultEntry{{Link: "a"}, {Link: "b"}, {Link: "c"}}
+	got, rejected := filterEntries(entries, 2, nil, nil)
+	if len(got) != 2 || got[1].Link != "b" || rejected != 0 {
+		t.Fatalf("capped selection = %+v (rejected %d)", got, rejected)
+	}
+	if all, _ := filterEntries(entries, 0, nil, nil); len(all) != 3 {
+		t.Fatalf("uncapped selection = %+v", all)
+	}
+}
+
+// A host that cannot be classified is left out and reported once, so an
+// unclassified node never ends up in a filtered pool.
+func TestFilterEntries_ClassificationFailureIsReported(t *testing.T) {
+	entries := []reporter.ResultEntry{
+		{Link: "a", Host: "broken.example", Protocol: "trojan", Port: 443},
+		{Link: "b", Host: "ok.example", Protocol: "trojan", Port: 443},
+	}
+	warns := 0
+	filter := func(host string) (bool, error) {
+		if host == "broken.example" {
+			return false, errors.New("no such host")
+		}
+		return true, nil
+	}
+	chosen, _ := filterEntries(entries, 0, filter, func(string, ...any) { warns++ })
+	if len(chosen) != 1 || chosen[0].Link != "b" {
+		t.Fatalf("selection = %+v", chosen)
+	}
+	if warns != 1 {
+		t.Fatalf("warnings = %d, want one summary warning", warns)
+	}
+}
+
+// A pool made of mostly rejected nodes never classifies the whole results
+// file: the scan is capped.
+func TestFilterEntries_BoundsTheScan(t *testing.T) {
+	var entries []reporter.ResultEntry
+	for i := 0; i < 500; i++ {
+		entries = append(entries, reporter.ResultEntry{Link: fmt.Sprintf("l%d", i), Host: "us.example"})
+	}
+	var calls atomic.Int64
+	chosen, _ := filterEntries(entries, 1, func(string) (bool, error) {
+		calls.Add(1)
+		return false, nil
+	}, nil)
+	if len(chosen) != 0 {
+		t.Fatalf("selection = %+v", chosen)
+	}
+	if got := calls.Load(); got != 200 {
+		t.Fatalf("classified %d entries, want the 200 cap", got)
 	}
 }
 

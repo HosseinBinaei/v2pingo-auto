@@ -74,14 +74,16 @@ func randomHex(n int) (string, error) {
 
 // newPanelHandler builds the panel HTTP handler. Anything outside the secret
 // path answers a plain 404 with no hint that the panel exists, and every
-// request under the path requires the admin basic-auth pair.
-func newPanelHandler(cfg PanelConfig, store *UserStore) http.Handler {
-	return &panelHandler{cfg: cfg, store: store}
+// request under the path requires the admin basic-auth pair. pools lists the
+// pools this server actually serves, so the create form only offers those.
+func newPanelHandler(cfg PanelConfig, store *UserStore, pools []string) http.Handler {
+	return &panelHandler{cfg: cfg, store: store, pools: pools}
 }
 
 type panelHandler struct {
 	cfg   PanelConfig
 	store *UserStore
+	pools []string
 }
 
 func (h *panelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -104,16 +106,21 @@ func (h *panelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case rest == "/" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(panelHTML(h.cfg)))
+		_, _ = w.Write([]byte(panelHTML(h.cfg, h.pools)))
 	case rest == "/api/users" && r.Method == http.MethodGet:
 		writeJSON(w, h.store.List())
 	case rest == "/api/users" && r.Method == http.MethodPost:
-		var in struct{ Name, Pass string }
+		var in struct{ Name, Pass, Pool string }
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
 			http.Error(w, "invalid JSON body", http.StatusBadRequest)
 			return
 		}
-		if err := h.store.Add(strings.TrimSpace(in.Name), in.Pass); err != nil {
+		pool, err := h.poolOrDefault(in.Pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := h.store.AddTo(strings.TrimSpace(in.Name), in.Pass, pool); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -135,6 +142,21 @@ func (h *panelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// poolOrDefault validates a requested pool against the pools this server
+// serves; an empty value means the default pool.
+func (h *panelHandler) poolOrDefault(name string) (string, error) {
+	pool, err := ParsePoolName(name)
+	if err != nil {
+		return "", err
+	}
+	for _, available := range h.pools {
+		if available == pool {
+			return pool, nil
+		}
+	}
+	return "", fmt.Errorf("pool %q is not served by this server", pool)
+}
+
 // authorized compares the presented basic-auth pair with the admin pair.
 func (h *panelHandler) authorized(r *http.Request) bool {
 	name, pass, ok := r.BasicAuth()
@@ -154,8 +176,13 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 // panelHTML is the single-page admin UI: user table with live usage, create
-// form and per-row delete. Plain HTML+JS, no dependencies.
-func panelHTML(cfg PanelConfig) string {
+// form (username, password and the pool the account is created for) and
+// per-row delete. Plain HTML+JS, no dependencies.
+func panelHTML(cfg PanelConfig, pools []string) string {
+	var options strings.Builder
+	for _, p := range pools {
+		options.WriteString(`<option value="` + p + `">` + poolTitle(p) + `</option>`)
+	}
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -171,7 +198,7 @@ func panelHTML(cfg PanelConfig) string {
   th { color: #888; font-weight: 600; }
   td button { border: 1px solid #c33; background: none; color: #c33; border-radius: 4px; padding: .15rem .5rem; cursor: pointer; }
   form { display: flex; gap: .5rem; margin: 1rem 0; flex-wrap: wrap; }
-  input { padding: .35rem .5rem; border: 1px solid #8886; border-radius: 4px; }
+  input, select { padding: .35rem .5rem; border: 1px solid #8886; border-radius: 4px; }
   input[name=name] { width: 10rem; } input[name=pass] { width: 12rem; }
   button.add { border: 1px solid #28a; background: #28a2; color: currentColor; border-radius: 4px; padding: .35rem .9rem; cursor: pointer; }
   .muted { color: #888; }
@@ -181,13 +208,15 @@ func panelHTML(cfg PanelConfig) string {
 <body>
 <h1>v2pingo panel <span>· SOCKS5 proxy admin</span></h1>
 <p class="muted">SOCKS5 endpoint for clients: <code>this-server-ip:` + strconv.Itoa(cfg.Port) + `</code> — user/password auth, traffic counts update live.</p>
+<p class="muted">Every account is created into one pool and its credentials connect only to that pool: <b>default</b> serves every healthy node, <b>non-US</b> serves only nodes whose IP is outside the United States. Both pools run side by side.</p>
 <table id="t">
-  <thead><tr><th>User</th><th>Password</th><th>Uploaded</th><th>Downloaded</th><th>Total</th><th>Active</th><th>Created</th><th></th></tr></thead>
+  <thead><tr><th>User</th><th>Pool</th><th>Password</th><th>Uploaded</th><th>Downloaded</th><th>Total</th><th>Active</th><th>Created</th><th></th></tr></thead>
   <tbody></tbody>
 </table>
 <form id="f">
   <input name="name" placeholder="username" autocomplete="off" required>
   <input name="pass" placeholder="password" autocomplete="off" required>
+  <select name="pool">` + options.String() + `</select>
   <button class="add" type="submit">Create proxy user</button>
 </form>
 <p class="muted" id="msg"></p>
@@ -196,6 +225,7 @@ const base = location.pathname.replace(/\/+$/, '');
 const fmt = n => n > 1073741824 ? (n/1073741824).toFixed(2)+' GB'
         : n > 1048576 ? (n/1048576).toFixed(1)+' MB'
         : n > 1024 ? (n/1024).toFixed(0)+' KB' : n+' B';
+const poolName = p => p === 'nonus' ? 'non-US' : 'default';
 async function load() {
   const r = await fetch(base + '/api/users');
   if (!r.ok) return;
@@ -205,7 +235,7 @@ async function load() {
   for (const u of rows) {
     const tr = document.createElement('tr');
     const total = u['in'] + u['out'];
-    tr.innerHTML = '<td>' + u.name + '</td><td><code>' + u.pass + '</code></td>'
+    tr.innerHTML = '<td>' + u.name + '</td><td>' + poolName(u.pool) + '</td><td><code>' + u.pass + '</code></td>'
       + '<td>' + fmt(u['in']) + '</td><td>' + fmt(u['out']) + '</td>'
       + '<td><b>' + fmt(total) + '</b></td><td>' + u.active + '</td>'
       + '<td class="muted">' + (u.created || '').slice(0, 10) + '</td>'
@@ -224,7 +254,7 @@ document.getElementById('f').onsubmit = async e => {
   const r = await fetch(base + '/api/users', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: f.name.value.trim(), pass: f.pass.value}),
+    body: JSON.stringify({name: f.name.value.trim(), pass: f.pass.value, pool: f.pool.value}),
   });
   const m = document.getElementById('msg');
   if (r.ok) { f.reset(); m.textContent = ''; } else { m.textContent = await r.text(); }
