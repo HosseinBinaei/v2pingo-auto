@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,19 +35,25 @@ type Options struct {
 	GeoFile     string        // cache file of the US IP ranges the non-US pool is built from
 }
 
-// poolTarget is one live pool of the server plus the filter that decides
-// which results entries may join it (nil = every entry).
+// poolTarget is one live pool of the server plus the rules that decide which
+// results entries may join it.
 type poolTarget struct {
 	pool     *Pool
 	selector *DestSelector
-	filter   nodeFilter
+	// prefilter drops entries before any node is started (nil = none). It is
+	// only the cheap path: a US IP literal is not worth starting at all.
+	prefilter nodeFilter
+	// allowExit decides whether a live node may join the pool, from its real
+	// exit address (nil = every node joins).
+	allowExit func(netip.Addr) bool
+	// probe measures a node's exit address when allowExit is set.
+	probe exitProbeFunc
 }
 
-// newPoolTarget builds a pool, its per-destination selector (when enabled)
-// and its entry filter.
-func newPoolTarget(name string, opts Options, filter nodeFilter) poolTarget {
+// newPoolTarget builds a pool and its per-destination selector (when enabled).
+func newPoolTarget(name string, opts Options) poolTarget {
 	pool := &Pool{Name: name}
-	t := poolTarget{pool: pool, filter: filter}
+	t := poolTarget{pool: pool}
 	if opts.DestProbe {
 		t.selector = NewDestSelector(pool)
 	}
@@ -84,10 +91,19 @@ func Run(ctx context.Context, opts Options) error {
 		opts.Port, panel.Path, panel.User, opts.PanelFile)
 
 	pools := NewPoolSet()
-	targets := []poolTarget{newPoolTarget(PoolDefault, opts, nil)}
+	targets := []poolTarget{newPoolTarget(PoolDefault, opts)}
 	if opts.NonUSPool {
+		// The second pool is gated on each node's real exit address: a node
+		// joins it only when the address a remote site sees is outside the
+		// United States. The country table only drops US IP literals cheaply
+		// before a node is started.
 		geo := LoadGeoFilter(opts.GeoFile)
-		targets = append(targets, newPoolTarget(PoolNonUS, opts, geo.AllowNonUS))
+		nonUS := newPoolTarget(PoolNonUS, opts)
+		nonUS.prefilter = geo.USLiteralFilter
+		nonUS.allowExit = geo.AllowExit
+		nonUS.probe = cachedExitProbe(probeExitIP)
+		targets = append(targets, nonUS)
+		log.Printf("the non-US pool admits a node only when its measured exit address is outside the United States")
 	} else {
 		log.Printf("the non-US pool is disabled (-nonus-pool=false)")
 	}
@@ -275,15 +291,26 @@ func refreshPool(t poolTarget, path string, top int) {
 	warnf := func(format string, args ...any) {
 		log.Printf("warn: pool "+t.pool.Name+": "+format, args...)
 	}
-	chosen, rejected := filterEntries(SelectEntries(entries, 0), top, t.filter, warnf)
-	if rejected > 0 {
-		log.Printf("pool %s: %d of the fastest entries left out by the pool filter", t.pool.Name, rejected)
+	ranked := SelectEntries(entries, 0)
+
+	var nodes []*Node
+	if t.allowExit != nil {
+		candidates, skipped := filterEntries(ranked, scanLimit(top), t.prefilter, warnf)
+		if skipped > 0 {
+			log.Printf("pool %s: %d US IP literal(s) skipped before start", t.pool.Name, skipped)
+		}
+		if len(candidates) == 0 {
+			log.Printf("warn: pool %s: no candidate survived the country prefilter — waiting for the next test run", t.pool.Name)
+			return
+		}
+		nodes = collectFilteredNodes(candidates, top, func(chunk []reporter.ResultEntry) []*Node {
+			return buildNodes(chunk, warnf)
+		}, t.allowExit, t.probe, warnf)
+	} else {
+		chosen, _ := filterEntries(ranked, top, t.prefilter, warnf)
+		nodes = buildNodes(chosen, warnf)
 	}
-	if len(chosen) == 0 {
-		log.Printf("warn: pool %s: no entry is allowed into this pool — waiting for the next test run", t.pool.Name)
-		return
-	}
-	nodes := buildNodes(chosen, warnf)
+
 	if len(nodes) == 0 {
 		log.Printf("warn: pool %s: none of the top entries could start — keeping the current pool", t.pool.Name)
 		return

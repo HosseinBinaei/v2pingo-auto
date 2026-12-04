@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"v2pingo/pkg/reporter"
 )
@@ -153,6 +155,113 @@ func TestFilterEntries_BoundsTheScan(t *testing.T) {
 	}
 	if got := calls.Load(); got != 200 {
 		t.Fatalf("classified %d entries, want the 200 cap", got)
+	}
+}
+
+// fakeExitTable plays the builder and the exit probe: every entry becomes a
+// node whose exit address comes from the table, and closed nodes are counted.
+type fakeExitTable struct {
+	exits  map[string]string
+	fail   map[string]bool
+	built  atomic.Int64
+	closed atomic.Int64
+}
+
+func (f *fakeExitTable) build(entries []reporter.ResultEntry) []*Node {
+	nodes := make([]*Node, 0, len(entries))
+	for _, e := range entries {
+		f.built.Add(1)
+		nodes = append(nodes, &Node{
+			display: e.Host,
+			dialer:  fakeDialer{},
+			close:   func() { f.closed.Add(1) },
+		})
+	}
+	return nodes
+}
+
+func (f *fakeExitTable) probe(ctx context.Context, key string, dialer N.Dialer) (netip.Addr, error) {
+	if f.fail[key] {
+		return netip.Addr{}, errors.New("probe failed")
+	}
+	addr, ok := f.exits[key]
+	if !ok {
+		return netip.Addr{}, errors.New("no exit")
+	}
+	return netip.MustParseAddr(addr), nil
+}
+
+// Only nodes whose real exit address is outside the US join the pool, and the
+// rejected ones are shut down immediately.
+func TestCollectFilteredNodes_KeepsOnlyAllowedExits(t *testing.T) {
+	g := testGeoFilter(t)
+	f := &fakeExitTable{exits: map[string]string{
+		"us.example": "185.230.230.142", // US, and missed by the old RIR list
+		"eu.example": "5.5.5.5",
+		"ap.example": "1.1.1.1",
+		"de.example": "9.9.9.9",
+	}}
+	entries := []reporter.ResultEntry{
+		{Host: "us.example"}, {Host: "eu.example"}, {Host: "ap.example"}, {Host: "de.example"},
+	}
+	kept := collectFilteredNodes(entries, 2, f.build, g.AllowExit, f.probe, nil)
+	if len(kept) != 2 || kept[0].display != "eu.example" || kept[1].display != "ap.example" {
+		t.Fatalf("kept = %+v", kept)
+	}
+	// the US node and the unused tail of the wave are closed
+	if got := f.closed.Load(); got != 2 {
+		t.Fatalf("closed nodes = %d, want 2", got)
+	}
+}
+
+// A wave made of mostly rejected exits does not stop the pool from filling:
+// the next wave is started.
+func TestCollectFilteredNodes_FillsFromTheNextWave(t *testing.T) {
+	g := testGeoFilter(t)
+	f := &fakeExitTable{exits: map[string]string{}}
+	var entries []reporter.ResultEntry
+	for i := 0; i < exitWaveMin; i++ {
+		host := fmt.Sprintf("us%d.example", i)
+		entries = append(entries, reporter.ResultEntry{Host: host})
+		f.exits[host] = "8.8.8.8"
+	}
+	entries = append(entries, reporter.ResultEntry{Host: "eu.example"})
+	f.exits["eu.example"] = "5.5.5.5"
+
+	warns := 0
+	kept := collectFilteredNodes(entries, 1, f.build, g.AllowExit, f.probe, func(string, ...any) { warns++ })
+	if len(kept) != 1 || kept[0].display != "eu.example" {
+		t.Fatalf("kept = %+v", kept)
+	}
+	if got := f.built.Load(); got != int64(exitWaveMin+1) {
+		t.Fatalf("started nodes = %d, want %d", got, exitWaveMin+1)
+	}
+	if got := f.closed.Load(); got != int64(exitWaveMin) {
+		t.Fatalf("closed nodes = %d, want %d", got, exitWaveMin)
+	}
+	if warns == 0 {
+		t.Fatal("rejections must be reported once")
+	}
+}
+
+// A node whose exit cannot be measured never joins the pool.
+func TestCollectFilteredNodes_UnverifiedNodeIsDropped(t *testing.T) {
+	g := testGeoFilter(t)
+	f := &fakeExitTable{
+		exits: map[string]string{"eu.example": "5.5.5.5"},
+		fail:  map[string]bool{"bad.example": true},
+	}
+	entries := []reporter.ResultEntry{{Host: "bad.example"}, {Host: "eu.example"}}
+	warns := 0
+	kept := collectFilteredNodes(entries, 0, f.build, g.AllowExit, f.probe, func(string, ...any) { warns++ })
+	if len(kept) != 1 || kept[0].display != "eu.example" {
+		t.Fatalf("kept = %+v", kept)
+	}
+	if got := f.closed.Load(); got != 1 {
+		t.Fatalf("closed nodes = %d, want 1", got)
+	}
+	if warns == 0 {
+		t.Fatal("an unverifiable node must be reported")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -340,4 +341,112 @@ func (p *Pool) Stats() (display string, healthy, total int) {
 		}
 	}
 	return p.nodes[p.active].display, healthy, len(p.nodes)
+}
+
+// warnFunc receives non-fatal pool events (a skipped entry, a rejected node).
+type warnFunc func(format string, args ...any)
+
+// nodeBuilder starts the live nodes of one chunk of candidate entries.
+type nodeBuilder func(entries []reporter.ResultEntry) []*Node
+
+const (
+	// exitProbeWorkers bounds the concurrent exit measurements of one wave.
+	exitProbeWorkers = 8
+	// exitWaveFactor is how many candidate entries one wave starts per wanted
+	// node, so a pool made of mostly US exits still fills up without starting
+	// hundreds of nodes at once.
+	exitWaveFactor = 3
+	exitWaveMin    = 12
+)
+
+// waveSize is how many candidate entries one build wave starts.
+func waveSize(top int) int {
+	if top <= 0 {
+		return exitWaveMin
+	}
+	if n := top * exitWaveFactor; n > exitWaveMin {
+		return n
+	}
+	return exitWaveMin
+}
+
+// exitVerdict is the measured exit address of one candidate node.
+type exitVerdict struct {
+	addr netip.Addr
+	err  error
+}
+
+// collectFilteredNodes starts candidates in waves and keeps only the nodes
+// whose measured exit address the gate allows, in ranking order, up to top (0
+// caps nothing). A rejected or unverifiable node is closed immediately, so a
+// node that exits through the wrong country never serves a client.
+func collectFilteredNodes(entries []reporter.ResultEntry, top int, build nodeBuilder, allow func(netip.Addr) bool, probe exitProbeFunc, warn warnFunc) []*Node {
+	wave := waveSize(top)
+	limit := scanLimit(top)
+	var kept []*Node
+	started, rejected, unverified := 0, 0, 0
+
+	for start := 0; start < len(entries) && started < limit && (top <= 0 || len(kept) < top); start += wave {
+		end := start + wave
+		if end > len(entries) {
+			end = len(entries)
+		}
+		candidates := build(entries[start:end])
+		started += len(candidates)
+		verdicts := measureExits(candidates, probe)
+
+		for i, n := range candidates {
+			v := verdicts[i]
+			switch {
+			case v.err != nil:
+				unverified++
+				closeNode(n)
+			case !allow(v.addr):
+				rejected++
+				closeNode(n)
+			default:
+				kept = append(kept, n)
+				if top > 0 && len(kept) >= top {
+					for _, extra := range candidates[i+1:] {
+						closeNode(extra)
+					}
+					if warn != nil {
+						warn("%d candidate(s) rejected by exit IP, %d could not be verified", rejected, unverified)
+					}
+					return kept
+				}
+			}
+		}
+	}
+	if warn != nil && (rejected > 0 || unverified > 0) {
+		warn("%d candidate(s) rejected by exit IP, %d could not be verified (started %d)", rejected, unverified, started)
+	}
+	return kept
+}
+
+// measureExits measures every candidate's real exit address in parallel.
+func measureExits(nodes []*Node, probe exitProbeFunc) []exitVerdict {
+	verdicts := make([]exitVerdict, len(nodes))
+	sem := make(chan struct{}, exitProbeWorkers)
+	var wg sync.WaitGroup
+	for i := range nodes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			addr, err := probe(context.Background(), nodes[i].display, nodes[i].dialer)
+			verdicts[i] = exitVerdict{addr: addr, err: err}
+		}(i)
+	}
+	wg.Wait()
+	return verdicts
+}
+
+// closeNode shuts one node down right away.
+func closeNode(n *Node) {
+	if n == nil || n.close == nil {
+		return
+	}
+	n.close()
 }

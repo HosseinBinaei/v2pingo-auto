@@ -1,42 +1,47 @@
 package serve
 
 import (
-	"context"
+	"bytes"
+	"compress/gzip"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Country data for the second pool comes from the aggregated per-country
-// blocks published by ipverse (plain CIDR lines generated from the RIR
-// delegations) and is cached on disk, so a restart classifies nodes even when
-// GitHub is unreachable.
+// Country data for the second pool comes from the DB-IP Lite country database
+// (https://db-ip.com, CC BY 4.0): one monthly CSV of address ranges with their
+// country. Only the United States ranges are kept, as a merged sorted table so
+// a membership test is a binary search.
+//
+// The RIR delegation lists used before were not enough: a block can be
+// allocated through RIPE (so absent from a per-country RIR list) and still be
+// located in the United States, which let a US exit address into the non-US
+// pool.
 const (
-	usIPv4BlocksURL = "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/us/ipv4-aggregated.txt"
-	usIPv6BlocksURL = "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/us/ipv6-aggregated.txt"
+	dbipURLTemplate = "https://download.db-ip.com/free/dbip-country-lite-%s.csv.gz"
+	// usRangesCacheHeader marks a cache written from the DB-IP CSV; a file with
+	// any other header (an older list) is ignored and replaced.
+	usRangesCacheHeader = "# dbip-lite country=US v2"
 
-	// usRangesMaxAge is how old the cached list may get before a refresh is
-	// attempted; a failed refresh keeps the cached list in use.
-	usRangesMaxAge = 7 * 24 * time.Hour
-	// geoRetryEvery bounds how often a failed load is retried, so a broken
-	// network never makes every pool refresh pay the lookups again.
+	// usRangesMaxAge is how old the cached table may get before a refresh is
+	// attempted; the database itself is rebuilt monthly.
+	usRangesMaxAge = 30 * 24 * time.Hour
+	// geoRetryEvery bounds how often a failed load is retried.
 	geoRetryEvery = 10 * time.Minute
 
-	geoFetchTimeout   = 2 * time.Minute
-	geoResolveTimeout = 5 * time.Second
+	geoFetchTimeout = 3 * time.Minute
 )
 
-// ipRange is one inclusive address range: the merged form of a CIDR list.
+// ipRange is one inclusive address range.
 type ipRange struct {
 	start, end netip.Addr
 }
@@ -44,108 +49,46 @@ type ipRange struct {
 // fetcher abstracts the network for tests.
 type fetcher func(url string) ([]byte, error)
 
-// GeoFilter classifies hosts by whether their addresses fall in the United
-// States, so a pool can leave those nodes out. The range list is loaded
-// lazily (cache first, then the network) and is never reloaded once a load
-// succeeded.
+// GeoFilter answers whether an address is in the United States. The table is
+// loaded lazily (cache first, then the network) and is never reloaded once a
+// load succeeded.
+//
+// A filter that could not load any data answers "not US" for nothing it is
+// asked: AllowExit fails closed, so the non-US pool stays empty instead of
+// silently accepting every node.
 type GeoFilter struct {
 	cachePath string
 	fetch     fetcher
-	resolve   func(host string) ([]netip.Addr, error)
 	now       func() time.Time
 
 	mu      sync.RWMutex
 	ranges  []ipRange
 	loaded  bool
 	lastTry time.Time
-
-	cacheMu sync.Mutex
-	hosts   map[string]bool
 }
 
-// LoadGeoFilter builds the filter used by the non-US pool. Nothing is
-// fetched until the first host is classified.
+// LoadGeoFilter builds the country filter used by the non-US pool. Nothing is
+// downloaded until the first question.
 func LoadGeoFilter(cachePath string) *GeoFilter {
 	return &GeoFilter{
 		cachePath: cachePath,
 		fetch:     httpFetch,
-		resolve:   defaultResolve,
 		now:       time.Now,
-		hosts:     make(map[string]bool),
 	}
 }
 
-// Ready reports whether the US range list is loaded.
+// Ready reports whether the US table is loaded.
 func (g *GeoFilter) Ready() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.loaded
 }
 
-// RangeCount reports how many merged ranges the list holds (0 before load).
+// RangeCount reports how many merged ranges the table holds.
 func (g *GeoFilter) RangeCount() int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return len(g.ranges)
-}
-
-// IsUSHost reports whether host (an IP literal or a domain name) has a United
-// States address. Any of the host's addresses in the US counts as US; a host
-// that cannot be resolved is an error rather than a guess, so an unknown node
-// never sneaks into a non-US pool.
-func (g *GeoFilter) IsUSHost(host string) (bool, error) {
-	if err := g.ensure(); err != nil {
-		return false, err
-	}
-	host = normalizeHost(host)
-	if host == "" {
-		return false, errors.New("empty host")
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return g.Contains(addr), nil
-	}
-
-	g.cacheMu.Lock()
-	us, ok := g.hosts[host]
-	g.cacheMu.Unlock()
-	if ok {
-		return us, nil
-	}
-
-	addrs, err := g.resolve(host)
-	if err != nil {
-		return false, fmt.Errorf("resolve %s: %w", host, err)
-	}
-	if len(addrs) == 0 {
-		return false, fmt.Errorf("resolve %s: no addresses", host)
-	}
-	us = false
-	for _, a := range addrs {
-		if g.Contains(a) {
-			us = true
-			break
-		}
-	}
-
-	// A bounded cache: DNS answers rarely change and a reset only costs a
-	// fresh lookup for the entries of the next pool build.
-	g.cacheMu.Lock()
-	if len(g.hosts) > 4096 {
-		g.hosts = make(map[string]bool)
-	}
-	g.hosts[host] = us
-	g.cacheMu.Unlock()
-	return us, nil
-}
-
-// AllowNonUS is the node filter of the second pool: it admits a host only
-// when it is certainly not in the United States.
-func (g *GeoFilter) AllowNonUS(host string) (bool, error) {
-	us, err := g.IsUSHost(host)
-	if err != nil {
-		return false, err
-	}
-	return !us, nil
 }
 
 // Contains reports whether addr falls inside one of the loaded US ranges.
@@ -162,8 +105,35 @@ func (g *GeoFilter) Contains(addr netip.Addr) bool {
 	return addr.Compare(g.ranges[i-1].end) <= 0
 }
 
-// ensure loads the range list on first use and retries a failed load at most
-// once per geoRetryEvery.
+// AllowExit is the gate of the non-US pool: it admits a node only when its
+// measured exit address is outside the United States. A missing country table
+// fails closed.
+func (g *GeoFilter) AllowExit(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if err := g.ensure(); err != nil {
+		return false
+	}
+	return !g.Contains(addr)
+}
+
+// USLiteralFilter is the cheap prefilter of the non-US pool: an entry whose
+// host is a US IP literal is dropped before any node is started. A domain is
+// never judged here — for those only the measured exit address decides.
+func (g *GeoFilter) USLiteralFilter(host string) (bool, error) {
+	addr, err := netip.ParseAddr(normalizeHost(host))
+	if err != nil {
+		return true, nil // not a literal: the exit probe decides
+	}
+	if err := g.ensure(); err != nil {
+		return true, nil // no table yet: let the exit probe decide
+	}
+	return !g.Contains(addr), nil
+}
+
+// ensure loads the table on first use and retries a failed load at most once
+// per geoRetryEvery.
 func (g *GeoFilter) ensure() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -171,7 +141,7 @@ func (g *GeoFilter) ensure() error {
 		return nil
 	}
 	if !g.lastTry.IsZero() && g.now().Sub(g.lastTry) < geoRetryEvery {
-		return errors.New("us ip range list is not available yet")
+		return errors.New("the us country table is not available yet")
 	}
 	g.lastTry = g.now()
 	ranges, err := g.loadRanges()
@@ -183,32 +153,27 @@ func (g *GeoFilter) ensure() error {
 }
 
 // loadRanges returns the US ranges: a fresh cache is used as is, a stale or
-// missing cache is refreshed from the network, and a failed refresh falls
-// back to the stale cache.
+// missing cache is rebuilt from the network, and a failed rebuild falls back
+// to the stale cache.
 func (g *GeoFilter) loadRanges() ([]ipRange, error) {
 	cached, age, cacheErr := readRangeCache(g.cachePath)
 	if cacheErr == nil && age < usRangesMaxAge {
 		return cached, nil
 	}
-	text, fetchErr := fetchUSText(g.fetch)
+	ranges, fetchErr := fetchUSRanges(g.fetch, g.now)
 	if fetchErr == nil {
-		ranges := mergeRanges(parsePrefixes(text))
-		if len(ranges) == 0 {
-			fetchErr = errors.New("the us range sources returned no CIDR blocks")
-		} else {
-			if g.cachePath != "" {
-				if err := os.WriteFile(g.cachePath, []byte(text), 0o644); err != nil {
-					log.Printf("warn: caching the us ip ranges in %s: %v", g.cachePath, err)
-				}
+		if g.cachePath != "" {
+			if err := writeRangeCache(g.cachePath, ranges); err != nil {
+				log.Printf("warn: caching the us ip ranges in %s: %v", g.cachePath, err)
 			}
-			return ranges, nil
 		}
+		return ranges, nil
 	}
 	if cacheErr == nil {
-		log.Printf("warn: refreshing the us ip ranges failed (%v) — using the cached list in %s", fetchErr, g.cachePath)
+		log.Printf("warn: refreshing the us country table failed (%v) — using the cached one in %s", fetchErr, g.cachePath)
 		return cached, nil
 	}
-	return nil, fmt.Errorf("no us ip range list: %w", fetchErr)
+	return nil, fmt.Errorf("no us country table: %w", fetchErr)
 }
 
 // normalizeHost lowercases a host and drops a trailing dot or IPv6 brackets.
@@ -218,21 +183,164 @@ func normalizeHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
-// fetchUSText downloads both ipverse US lists. They fail independently, so a
-// single broken source never disables the filter.
-func fetchUSText(fetch fetcher) (string, error) {
-	v4, v4err := fetch(usIPv4BlocksURL)
-	v6, v6err := fetch(usIPv6BlocksURL)
-	if len(v4) == 0 && len(v6) == 0 {
-		return "", fmt.Errorf("ipv4 list: %v (and ipv6 list: %v)", v4err, v6err)
+// fetchUSRanges downloads the newest DB-IP Lite country CSV it can find: the
+// current month, then the previous one (the file for a month appears with it).
+func fetchUSRanges(fetch fetcher, now func() time.Time) ([]ipRange, error) {
+	months := []string{
+		now().UTC().Format("2006-01"),
+		now().UTC().AddDate(0, -1, 0).Format("2006-01"),
 	}
-	if v4err != nil || v6err != nil {
-		log.Printf("warn: one us ip range source failed (ipv4: %v, ipv6: %v)", v4err, v6err)
+	var lastErr error
+	for _, month := range months {
+		data, err := fetch(fmt.Sprintf(dbipURLTemplate, month))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		ranges, err := parseDBIPUS(data)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return ranges, nil
 	}
-	return string(v4) + "\n" + string(v6), nil
+	return nil, lastErr
 }
 
-// httpFetch is the production fetcher behind the geo refresh.
+// parseDBIPUS reads the gzipped "start_ip,end_ip,country" CSV and keeps the
+// United States ranges.
+func parseDBIPUS(data []byte) ([]ipRange, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("db-ip csv is not gzip: %w", err)
+	}
+	defer zr.Close()
+
+	r := csv.NewReader(zr)
+	r.FieldsPerRecord = -1
+	var ranges []ipRange
+	first := true
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("db-ip csv: %w", err)
+		}
+		if first {
+			first = false
+			if len(rec) > 0 && strings.EqualFold(strings.TrimSpace(rec[0]), "start_ip") {
+				continue // header row
+			}
+		}
+		if len(rec) < 3 || !strings.EqualFold(strings.TrimSpace(rec[2]), "US") {
+			continue
+		}
+		start, err := netip.ParseAddr(strings.TrimSpace(rec[0]))
+		if err != nil {
+			continue
+		}
+		end, err := netip.ParseAddr(strings.TrimSpace(rec[1]))
+		if err != nil {
+			continue
+		}
+		ranges = append(ranges, ipRange{start: start, end: end})
+	}
+	merged := mergeIPRanges(ranges)
+	if len(merged) == 0 {
+		return nil, errors.New("the db-ip csv held no US ranges")
+	}
+	return merged, nil
+}
+
+// readRangeCache reads the cached US table and how old it is. A cache written
+// by another source (its header is different) counts as missing.
+func readRangeCache(path string) ([]ipRange, time.Duration, error) {
+	if path == "" {
+		return nil, 0, errors.New("no cache file configured")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != usRangesCacheHeader {
+		return nil, 0, fmt.Errorf("%s was not written from the db-ip country table", path)
+	}
+	var ranges []ipRange
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		startText, endText, ok := strings.Cut(line, ",")
+		if !ok {
+			continue
+		}
+		start, err := netip.ParseAddr(strings.TrimSpace(startText))
+		if err != nil {
+			continue
+		}
+		end, err := netip.ParseAddr(strings.TrimSpace(endText))
+		if err != nil {
+			continue
+		}
+		ranges = append(ranges, ipRange{start: start, end: end})
+	}
+	merged := mergeIPRanges(ranges)
+	if len(merged) == 0 {
+		return nil, 0, fmt.Errorf("%s holds no ranges", path)
+	}
+	return merged, time.Since(info.ModTime()), nil
+}
+
+// writeRangeCache stores the US table with the format header.
+func writeRangeCache(path string, ranges []ipRange) error {
+	var b strings.Builder
+	b.WriteString(usRangesCacheHeader)
+	b.WriteByte('\n')
+	b.WriteString("# IP Geolocation by DB-IP (https://db-ip.com), CC BY 4.0\n")
+	for _, r := range ranges {
+		b.WriteString(r.start.String())
+		b.WriteByte(',')
+		b.WriteString(r.end.String())
+		b.WriteByte('\n')
+	}
+	return os.WriteFile(path, []byte(b.String()), 0o644)
+}
+
+// mergeIPRanges sorts ranges by start and collapses the overlapping or
+// adjacent ones, which is what keeps a membership test a binary search.
+func mergeIPRanges(ranges []ipRange) []ipRange {
+	valid := ranges[:0]
+	for _, r := range ranges {
+		if r.start.IsValid() && r.end.IsValid() && r.start.Compare(r.end) <= 0 {
+			valid = append(valid, r)
+		}
+	}
+	sort.Slice(valid, func(i, j int) bool { return valid[i].start.Compare(valid[j].start) < 0 })
+	merged := valid[:0]
+	for _, r := range valid {
+		if n := len(merged); n > 0 {
+			prev := &merged[n-1]
+			if r.start.Compare(prev.end) <= 0 || prev.end.Next() == r.start {
+				if r.end.Compare(prev.end) > 0 {
+					prev.end = r.end
+				}
+				continue
+			}
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
+// httpFetch is the production fetcher behind the country table refresh.
 func httpFetch(url string) ([]byte, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -249,87 +357,5 @@ func httpFetch(url string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s: %s", url, resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-}
-
-// defaultResolve looks a host up, bounded by geoResolveTimeout.
-func defaultResolve(host string) ([]netip.Addr, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), geoResolveTimeout)
-	defer cancel()
-	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-}
-
-// readRangeCache reads the cached CIDR list and how old it is.
-func readRangeCache(path string) ([]ipRange, time.Duration, error) {
-	if path == "" {
-		return nil, 0, errors.New("no cache file configured")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	ranges := mergeRanges(parsePrefixes(string(data)))
-	if len(ranges) == 0 {
-		return nil, 0, fmt.Errorf("%s holds no CIDR blocks", filepath.Base(path))
-	}
-	return ranges, time.Since(info.ModTime()), nil
-}
-
-// parsePrefixes reads CIDR lines, ignoring comments and unparsable lines.
-func parsePrefixes(text string) []netip.Prefix {
-	var prefixes []netip.Prefix
-	for _, line := range strings.Split(text, "\n") {
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if p, err := netip.ParsePrefix(line); err == nil {
-			prefixes = append(prefixes, p.Masked())
-		}
-	}
-	return prefixes
-}
-
-// mergeRanges turns CIDR blocks into sorted, non-overlapping address ranges,
-// which is what makes a membership test a binary search.
-func mergeRanges(prefixes []netip.Prefix) []ipRange {
-	ranges := make([]ipRange, 0, len(prefixes))
-	for _, p := range prefixes {
-		ranges = append(ranges, ipRange{start: p.Addr(), end: lastAddr(p)})
-	}
-	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start.Less(ranges[j].start) })
-	merged := ranges[:0]
-	for _, r := range ranges {
-		if n := len(merged); n > 0 {
-			prev := &merged[n-1]
-			// overlapping or adjacent ranges collapse into one
-			if r.start.Compare(prev.end) <= 0 || prev.end.Next() == r.start {
-				if r.end.Compare(prev.end) > 0 {
-					prev.end = r.end
-				}
-				continue
-			}
-		}
-		merged = append(merged, r)
-	}
-	return merged
-}
-
-// lastAddr is the highest address a prefix covers.
-func lastAddr(p netip.Prefix) netip.Addr {
-	addr := p.Masked().Addr()
-	bits := addr.BitLen()
-	b := addr.AsSlice()
-	for i := p.Bits(); i < bits; i++ {
-		b[i/8] |= 1 << (7 - uint(i%8))
-	}
-	out, _ := netip.AddrFromSlice(b)
-	return out
+	return io.ReadAll(io.LimitReader(resp.Body, 128<<20))
 }

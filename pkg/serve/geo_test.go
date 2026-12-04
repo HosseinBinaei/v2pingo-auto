@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"net/netip"
 	"os"
@@ -10,181 +12,223 @@ import (
 	"time"
 )
 
-// testUSRanges is a small slice shaped like the ipverse US list.
-const testUSRanges = `# ipverse country-ip-blocks, country/us
-1.0.0.0/24
-1.0.1.0/24
-8.8.8.0/24
-2606:4700::/32
-`
+// testCSV is a tiny DB-IP Lite country CSV: two US blocks (one of them split
+// into two adjacent rows), one IPv6 US block and two foreign ones.
+var testCSV = [][]string{
+	{"start_ip", "end_ip", "country"},
+	{"1.0.0.0", "1.0.0.255", "US"},
+	{"1.0.1.0", "1.0.1.255", "US"},
+	{"8.8.8.0", "8.8.8.255", "US"},
+	{"5.5.5.0", "5.5.5.255", "RU"},
+	{"185.230.230.0", "185.230.230.255", "US"},
+	{"2606:4700::", "2606:4700:ffff:ffff:ffff:ffff:ffff:ffff", "US"},
+	{"2a00:1450::", "2a00:1450:ffff:ffff:ffff:ffff:ffff:ffff", "NL"},
+}
 
-// testGeoFilter is a filter with the US list already cached and a fake
-// resolver, so no test ever touches the network.
+// gzipCSV renders CSV rows as the gzipped payload DB-IP serves.
+func gzipCSV(t *testing.T, rows [][]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	for _, row := range rows {
+		if _, err := zw.Write([]byte(strings.Join(row, ",") + "\n")); err != nil {
+			t.Fatalf("build csv: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("build csv: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// testGeoFilter is a filter with the US table already cached, so no test
+// touches the network.
 func testGeoFilter(t *testing.T) *GeoFilter {
 	t.Helper()
-	g := &GeoFilter{
-		cachePath: filepath.Join(t.TempDir(), "us-ip-ranges.txt"),
-		fetch:     func(string) ([]byte, error) { return nil, errors.New("offline") },
-		resolve: func(host string) ([]netip.Addr, error) {
-			switch host {
-			case "us.example":
-				return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
-			case "mixed.example":
-				return []netip.Addr{netip.MustParseAddr("5.5.5.5"), netip.MustParseAddr("1.0.0.9")}, nil
-			case "eu.example":
-				return []netip.Addr{netip.MustParseAddr("5.5.5.5")}, nil
-			}
-			return nil, errors.New("no such host")
-		},
-		now:   time.Now,
-		hosts: make(map[string]bool),
+	ranges, err := parseDBIPUS(gzipCSV(t, testCSV))
+	if err != nil {
+		t.Fatalf("parse test csv: %v", err)
 	}
-	if err := os.WriteFile(g.cachePath, []byte(testUSRanges), 0o600); err != nil {
+	path := filepath.Join(t.TempDir(), "us-ip-ranges.txt")
+	g := &GeoFilter{
+		cachePath: path,
+		fetch:     func(string) ([]byte, error) { return nil, errors.New("offline") },
+		now:       time.Now,
+	}
+	if err := writeRangeCache(path, ranges); err != nil {
 		t.Fatalf("write cache: %v", err)
 	}
 	return g
 }
 
-func TestGeoFilter_ClassifiesIPLiterals(t *testing.T) {
-	g := testGeoFilter(t)
+func TestParseDBIPUS_KeepsAndMergesUSRanges(t *testing.T) {
+	ranges, err := parseDBIPUS(gzipCSV(t, testCSV))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	// 1.0.0.0-1.0.0.255 and 1.0.1.0-1.0.1.255 collapse into one range
+	if len(ranges) != 4 {
+		t.Fatalf("merged ranges = %d, want 4", len(ranges))
+	}
+	g := &GeoFilter{ranges: ranges, loaded: true}
 	for _, tc := range []struct {
 		ip   string
 		want bool
 	}{
 		{"1.0.0.7", true},
+		{"1.0.1.200", true}, // the merged continuation
 		{"8.8.8.8", true},
+		{"185.230.230.142", true}, // the address the old RIR list missed
 		{"2606:4700::1111", true},
 		{"5.5.5.5", false},
-		{"185.1.1.1", false},
 		{"2a00:1450::1", false},
 	} {
-		got, err := g.IsUSHost(tc.ip)
-		if err != nil {
-			t.Fatalf("IsUSHost(%s): %v", tc.ip, err)
-		}
-		if got != tc.want {
-			t.Fatalf("IsUSHost(%s) = %v, want %v", tc.ip, got, tc.want)
+		addr := netip.MustParseAddr(tc.ip)
+		if got := g.Contains(addr); got != tc.want {
+			t.Fatalf("Contains(%s) = %v, want %v", tc.ip, got, tc.want)
 		}
 	}
 }
 
-// Adjacent blocks collapse into one range, which is what keeps the membership
-// test a binary search instead of a scan.
-func TestGeoFilter_MergesAdjacentRanges(t *testing.T) {
+func TestParseDBIPUS_RejectsNonGzipAndEmpty(t *testing.T) {
+	if _, err := parseDBIPUS([]byte("start_ip,end_ip,country\n")); err == nil {
+		t.Fatal("a non-gzip payload must fail")
+	}
+	if _, err := parseDBIPUS(gzipCSV(t, [][]string{{"start_ip", "end_ip", "country"}, {"5.5.5.0", "5.5.5.255", "RU"}})); err == nil {
+		t.Fatal("a payload without US rows must fail instead of returning an empty table")
+	}
+}
+
+// AllowExit is the gate of the non-US pool: US addresses are refused.
+func TestGeoFilter_AllowExit(t *testing.T) {
 	g := testGeoFilter(t)
-	if err := g.ensure(); err != nil {
-		t.Fatalf("ensure: %v", err)
+	if g.AllowExit(netip.MustParseAddr("185.230.230.142")) {
+		t.Fatal("a US exit address must be refused")
 	}
-	// 1.0.0.0/24 + 1.0.1.0/24 -> one range, plus 8.8.8.0/24 and the v6 block
-	if n := g.RangeCount(); n != 3 {
-		t.Fatalf("merged range count = %d, want 3", n)
+	if !g.AllowExit(netip.MustParseAddr("5.5.5.5")) {
+		t.Fatal("a non-US exit address must be allowed")
 	}
-	if !g.Contains(netip.MustParseAddr("1.0.1.255")) {
-		t.Fatal("the merged range must cover the second block")
-	}
-}
-
-func TestGeoFilter_ClassifiesDomains(t *testing.T) {
-	g := testGeoFilter(t)
-	for host, want := range map[string]bool{
-		"us.example":    true,
-		"mixed.example": true, // any US address makes the host US
-		"eu.example":    false,
-	} {
-		got, err := g.IsUSHost(host)
-		if err != nil {
-			t.Fatalf("IsUSHost(%s): %v", host, err)
-		}
-		if got != want {
-			t.Fatalf("IsUSHost(%s) = %v, want %v", host, got, want)
-		}
-	}
-
-	allowed, err := g.AllowNonUS("eu.example")
-	if err != nil || !allowed {
-		t.Fatalf("AllowNonUS(eu.example) = %v, %v", allowed, err)
-	}
-	allowed, err = g.AllowNonUS("us.example")
-	if err != nil || allowed {
-		t.Fatalf("AllowNonUS(us.example) = %v, %v (a US host must be rejected)", allowed, err)
+	if g.AllowExit(netip.Addr{}) {
+		t.Fatal("an unknown exit address must be refused")
 	}
 }
 
-// A host that cannot be resolved is an error, not a silent pass.
-func TestGeoFilter_UnresolvableHostIsAnError(t *testing.T) {
-	g := testGeoFilter(t)
-	if _, err := g.AllowNonUS("nowhere.example"); err == nil {
-		t.Fatal("an unresolvable host must report an error")
-	}
-}
-
-func TestGeoFilter_UnavailableListIsAnError(t *testing.T) {
+// Without a country table nothing joins the pool: the gate fails closed.
+func TestGeoFilter_FailsClosedWithoutTable(t *testing.T) {
 	g := LoadGeoFilter(filepath.Join(t.TempDir(), "missing.txt"))
 	g.fetch = func(string) ([]byte, error) { return nil, errors.New("offline") }
-	if _, err := g.AllowNonUS("1.0.0.1"); err == nil {
-		t.Fatal("without a US list every classification must fail")
+	if g.AllowExit(netip.MustParseAddr("5.5.5.5")) {
+		t.Fatal("an unavailable table must refuse every exit address")
 	}
 	if g.Ready() {
 		t.Fatal("a failed load must not mark the filter ready")
 	}
 }
 
-// A first start downloads the list and caches it; the next start reads the
+// The prefilter only judges IP literals; a domain never decides a node's
+// country, and a missing table never drops a candidate that could still pass
+// the exit check.
+func TestGeoFilter_USLiteralFilter(t *testing.T) {
+	g := testGeoFilter(t)
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{"185.230.230.142", false},
+		{"8.8.8.8", false},
+		{"[2606:4700::1]", false},
+		{"5.5.5.5", true},
+		{"edge.example.com", true},
+		{"", true},
+	} {
+		allowed, err := g.USLiteralFilter(tc.host)
+		if err != nil || allowed != tc.want {
+			t.Fatalf("USLiteralFilter(%q) = %v, %v; want %v", tc.host, allowed, err, tc.want)
+		}
+	}
+
+	noTable := LoadGeoFilter(filepath.Join(t.TempDir(), "missing.txt"))
+	noTable.fetch = func(string) ([]byte, error) { return nil, errors.New("offline") }
+	if allowed, _ := noTable.USLiteralFilter("8.8.8.8"); !allowed {
+		t.Fatal("without a table the prefilter must not drop candidates")
+	}
+}
+
+// The first start downloads the table and caches it; the next start reads the
 // cache without the network.
 func TestGeoFilter_FetchesThenUsesTheCache(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "us-ip-ranges.txt")
 	g := LoadGeoFilter(cache)
+	fetched := 0
 	g.fetch = func(url string) ([]byte, error) {
-		if strings.Contains(url, "ipv6") {
-			return nil, errors.New("ipv6 source down")
+		fetched++
+		if !strings.Contains(url, time.Now().UTC().Format("2006-01")) {
+			t.Fatalf("unexpected database url %q", url)
 		}
-		return []byte("9.9.9.0/24\n"), nil
+		return gzipCSV(t, testCSV), nil
 	}
-	us, err := g.IsUSHost("9.9.9.9")
-	if err != nil || !us {
-		t.Fatalf("IsUSHost after fetch = %v, %v", us, err)
+	if !g.AllowExit(netip.MustParseAddr("5.5.5.5")) || g.AllowExit(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("the fetched table was not used")
 	}
-	if !g.Ready() {
-		t.Fatal("filter must be ready after a partial fetch")
+	if fetched != 1 {
+		t.Fatalf("fetch calls = %d, want 1", fetched)
 	}
 	data, err := os.ReadFile(cache)
-	if err != nil || !strings.Contains(string(data), "9.9.9.0/24") {
-		t.Fatalf("cache file not written: %v (%q)", err, string(data))
+	if err != nil {
+		t.Fatalf("cache file: %v", err)
+	}
+	if !strings.HasPrefix(string(data), usRangesCacheHeader) {
+		t.Fatalf("cache header missing: %q", string(data[:40]))
 	}
 
 	g2 := LoadGeoFilter(cache)
-	g2.fetch = func(string) ([]byte, error) { return nil, errors.New("offline") }
-	if us, err := g2.IsUSHost("9.9.9.9"); err != nil || !us {
-		t.Fatalf("cached start = %v, %v", us, err)
+	g2.fetch = func(string) ([]byte, error) {
+		t.Fatal("a fresh cache must not be downloaded again")
+		return nil, nil
+	}
+	if !g2.AllowExit(netip.MustParseAddr("5.5.5.5")) {
+		t.Fatal("the cached table was not used")
 	}
 }
 
-// An old cache is refreshed; a failed refresh keeps it in use.
-func TestGeoFilter_StaleCacheIsRefreshed(t *testing.T) {
+// An old cache is refreshed, and a cache written by the previous source is
+// ignored instead of being trusted.
+func TestGeoFilter_StaleAndForeignCaches(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "us-ip-ranges.txt")
-	if err := os.WriteFile(cache, []byte("1.0.0.0/24\n"), 0o600); err != nil {
+	ranges, err := parseDBIPUS(gzipCSV(t, testCSV))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if err := writeRangeCache(cache, ranges); err != nil {
 		t.Fatalf("write cache: %v", err)
 	}
-	old := time.Now().Add(-30 * 24 * time.Hour)
+	old := time.Now().Add(-40 * 24 * time.Hour)
 	if err := os.Chtimes(cache, old, old); err != nil {
 		t.Fatalf("age the cache: %v", err)
 	}
 
-	g := LoadGeoFilter(cache)
-	g.fetch = func(string) ([]byte, error) { return []byte("9.9.9.0/24\n"), nil }
-	if us, err := g.IsUSHost("9.9.9.9"); err != nil || !us {
-		t.Fatalf("refreshed list = %v, %v", us, err)
+	fresh := &GeoFilter{cachePath: cache, fetch: func(string) ([]byte, error) {
+		return gzipCSV(t, [][]string{
+			{"start_ip", "end_ip", "country"},
+			{"9.9.9.0", "9.9.9.255", "US"},
+		}), nil
+	}, now: time.Now}
+	if fresh.AllowExit(netip.MustParseAddr("9.9.9.9")) {
+		t.Fatal("the refreshed table must be used")
 	}
-	if g.Contains(netip.MustParseAddr("1.0.0.9")) {
-		t.Fatal("the stale range must be replaced by the refreshed list")
+	if !fresh.AllowExit(netip.MustParseAddr("5.5.5.5")) {
+		t.Fatal("the refreshed table replaced the old rows, so 5.5.5.5 is simply unknown")
 	}
 
-	// same age, but the refresh fails: the stale list still answers
-	failing := testGeoFilter(t)
-	if err := os.Chtimes(failing.cachePath, old, old); err != nil {
-		t.Fatalf("age the cache: %v", err)
+	// the old cache format (plain CIDR lines, no header) is not trusted
+	foreignCache := filepath.Join(t.TempDir(), "us-ip-ranges.txt")
+	if err := os.WriteFile(foreignCache, []byte("1.0.0.0/24\n"), 0o600); err != nil {
+		t.Fatalf("write foreign cache: %v", err)
 	}
-	if us, err := failing.IsUSHost("1.0.0.9"); err != nil || !us {
-		t.Fatalf("a failed refresh must keep the cached list: %v, %v", us, err)
+	foreign := &GeoFilter{cachePath: foreignCache, fetch: func(string) ([]byte, error) {
+		return gzipCSV(t, testCSV), nil
+	}, now: time.Now}
+	if foreign.AllowExit(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("the foreign cache must be replaced by the db-ip table")
 	}
 }
