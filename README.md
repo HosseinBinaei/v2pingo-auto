@@ -594,14 +594,16 @@ rotates to the next one every minute.
   username/password pair. Accounts live in `serve-users.json` (mode `0600`);
   an older single-credential `serve-auth.txt` is imported as the first
   account on upgrade.
-- **Two pools, chosen per account:** every account is created into one of two
-  pools. The **default** pool keeps every healthy node; the **non-US** pool
-  keeps only the nodes whose **real exit address** is outside the United
-  States, so an account created in it never leaves from a US IP. Both pools
-  are built from the same results file and rank, rotate, fail over and probe
-  per destination exactly the same way; they run side by side, so accounts of
-  the two pools can be online at the same time without affecting each other.
-- **Exit address, not host address, decides the non-US pool:** when the pool
+- **Three pools, chosen per account:** every account is created into one of
+  three pools. The **default** pool keeps every healthy node; the **non-US**
+  pool keeps only the nodes whose **real exit address** is outside the United
+  States, so an account created in it never leaves from a US IP; the
+  **Germany** pool (`de`) keeps only the nodes whose **real exit address** is
+  in Germany. All pools are built from the same results file and rank, rotate,
+  fail over and probe per destination exactly the same way; they run side by
+  side, so accounts of the different pools can be online at the same time
+  without affecting each other.
+- **Exit address, not host address, decides the country pools:** when a pool
   is built, every candidate node is asked for the address a remote site sees
   (a plain-text IP echo service reached *through* the node), and only the
   nodes whose answer is outside the United States stay. This covers what the
@@ -609,11 +611,15 @@ rotates to the next one every minute.
   registered through one RIR but located in another country. The country of
   that address comes from the
   [DB-IP Lite](https://db-ip.com) country database (CC BY 4.0), cached in
-  `us-ip-ranges.txt` and refreshed monthly; the host address is only a cheap
-  prefilter for US IP literals. A node that cannot be measured, and a server
-  without the country table, fail closed — nothing joins the non-US pool
-  rather than risking a US exit. Disable the second pool with
-  `-nonus-pool=false`.
+  `us-ip-ranges.txt` for the non-US pool and in `de-ip-ranges.txt` for the
+  German one, and refreshed monthly; the host address is only a cheap
+  prefilter for IP literals. The non-US pool requires the exit address to be
+  outside the United States, the German pool requires it to be in Germany, so
+  a German account really leaves from a German IP (and a proxy that merely
+  lives on a German host while exiting elsewhere is kept out). A node that
+  cannot be measured, and a server without the country table, fail closed —
+  nothing joins the country pool rather than risking a wrong exit. Disable the
+  pools with `-nonus-pool=false` and `-de-pool=false`.
 - **Admin web panel:** the same port also serves a small management panel —
   a connection whose first byte is `0x05` is SOCKS5, anything else is HTTP.
   The panel lives under a secret random URL path (e.g.

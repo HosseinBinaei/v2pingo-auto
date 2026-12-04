@@ -29,6 +29,8 @@ func main() {
 	timeoutFlag := flag.Duration("timeout", 15*time.Second, "Per-attempt timeout for dialing through a node")
 	nonUSFlag := flag.Bool("nonus-pool", true, "Serve the second pool next to the default one: only nodes whose measured exit IP is outside the United States (the panel binds each account to a pool)")
 	geoFileFlag := flag.String("geo-file", "us-ip-ranges.txt", "File that caches the US address table (DB-IP Lite country data) the non-US pool is checked against (downloaded on first start)")
+	deFlag := flag.Bool("de-pool", true, "Serve a third pool next to the others: only nodes whose measured exit IP is in Germany (the panel binds each account to a pool)")
+	deFileFlag := flag.String("de-file", "de-ip-ranges.txt", "File that caches the German address table (DB-IP Lite country data) the German pool is checked against (downloaded on first start)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -48,6 +50,8 @@ func main() {
 		DialTimeout: *timeoutFlag,
 		NonUSPool:   *nonUSFlag,
 		GeoFile:     *geoFileFlag,
+		DEPool:      *deFlag,
+		DEFile:      *deFileFlag,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)

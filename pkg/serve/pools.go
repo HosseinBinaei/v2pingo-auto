@@ -7,11 +7,13 @@ import (
 
 // Pool names. Every SOCKS account is bound to exactly one of them: the
 // default pool serves every healthy node, the non-US pool only the nodes
-// whose IP is outside the United States. Rotation, failover and
-// per-destination selection work the same way inside each pool.
+// whose IP is outside the United States, the German pool only the nodes whose
+// IP is in Germany. Rotation, failover and per-destination selection work the
+// same way inside each pool.
 const (
 	PoolDefault = "default"
 	PoolNonUS   = "nonus"
+	PoolDE      = "de"
 )
 
 // ParsePoolName normalizes a pool name coming from the panel, the users file
@@ -22,16 +24,32 @@ func ParsePoolName(name string) (string, error) {
 		return PoolDefault, nil
 	case PoolNonUS, "non-us", "non_us":
 		return PoolNonUS, nil
+	case PoolDE, "de-de", "germany", "deu":
+		return PoolDE, nil
 	}
-	return "", fmt.Errorf("unknown pool %q (use %q or %q)", strings.TrimSpace(name), PoolDefault, PoolNonUS)
+	return "", fmt.Errorf("unknown pool %q (use %q, %q or %q)", strings.TrimSpace(name), PoolDefault, PoolNonUS, PoolDE)
 }
 
 // poolTitle is the human label of a pool, used by the panel and the logs.
 func poolTitle(name string) string {
-	if name == PoolNonUS {
+	switch name {
+	case PoolNonUS:
 		return "non-US (no US IPs)"
+	case PoolDE:
+		return "Germany (DE exit only)"
 	}
 	return "default (all nodes)"
+}
+
+// poolShortLabel is the compact pool label the panel's user table shows.
+func poolShortLabel(name string) string {
+	switch name {
+	case PoolNonUS:
+		return "non-US"
+	case PoolDE:
+		return "Germany"
+	}
+	return "default"
 }
 
 // PoolSet holds the live pools by name, each with its own per-destination
@@ -66,8 +84,8 @@ func (s *PoolSet) Names() []string {
 }
 
 // Lookup returns the pool of a user's pool name. An unknown or unconfigured
-// pool is an error rather than a fall back to the default pool: a non-US user
-// must never be served by a node the filter rejected.
+// pool is an error rather than a fall back to the default pool: a non-US or
+// German user must never be served by a node the filter rejected.
 func (s *PoolSet) Lookup(name string) (*Pool, *DestSelector, error) {
 	key, err := ParsePoolName(name)
 	if err != nil {

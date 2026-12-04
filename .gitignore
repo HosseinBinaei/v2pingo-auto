@@ -28,8 +28,9 @@ serve-auth.txt
 serve-users.json
 panel.json
 
-# Cached US IP ranges of the non-US pool
+# Cached country IP ranges of the non-US and German pools
 us-ip-ranges.txt
+de-ip-ranges.txt
 
 # Editor / IDE
 .vscode/

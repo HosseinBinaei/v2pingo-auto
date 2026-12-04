@@ -22,7 +22,7 @@ func newTestPanel(t *testing.T) (http.Handler, *UserStore) {
 	t.Helper()
 	store := testStore("seed", "sp")
 	cfg := PanelConfig{User: "admin", Pass: "panel-pass", Path: "s3cr3tpath", Port: 1080}
-	return newPanelHandler(cfg, store, []string{PoolDefault, PoolNonUS}), store
+	return newPanelHandler(cfg, store, []string{PoolDefault, PoolNonUS, PoolDE}), store
 }
 
 // Outside the secret path the panel does not exist at all — no hint, just 404.
@@ -156,12 +156,48 @@ func TestPanel_CreatesUserInChosenPool(t *testing.T) {
 		t.Fatalf("the list does not report the user's pool: %+v", users)
 	}
 
-	// and the page offers both pools
+	// and the page offers every pool the server serves
 	page := panelRequest(h, http.MethodGet, "/s3cr3tpath", auth, "").Body.String()
-	for _, want := range []string{`<select name="pool">`, `value="` + PoolDefault + `"`, `value="` + PoolNonUS + `"`} {
+	for _, want := range []string{`<select name="pool">`, `value="` + PoolDefault + `"`, `value="` + PoolNonUS + `"`, `value="` + PoolDE + `"`} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("panel page is missing %q", want)
 		}
+	}
+}
+
+// An account created for the German pool stays in it and is reported as such,
+// next to accounts of the other pools.
+func TestPanel_CreatesUserInGermanPool(t *testing.T) {
+	h, store := newTestPanel(t)
+	auth := "admin:panel-pass"
+
+	if rec := panelRequest(h, http.MethodPost, "/s3cr3tpath/api/users", auth, `{"name":"deu","pass":"dep","pool":"de"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create in the German pool = %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	v, ok := store.Authenticate("deu", "dep")
+	if !ok || v.Pool != PoolDE {
+		t.Fatalf("created user pool = %q (authenticated %v), want %q", v.Pool, ok, PoolDE)
+	}
+
+	rec := panelRequest(h, http.MethodGet, "/s3cr3tpath/api/users", auth, "")
+	var users []UserView
+	if err := json.Unmarshal(rec.Body.Bytes(), &users); err != nil {
+		t.Fatalf("list is not JSON: %v", err)
+	}
+	found := false
+	for _, u := range users {
+		if u.Name == "deu" {
+			found = u.Pool == PoolDE
+		}
+	}
+	if !found {
+		t.Fatalf("the list does not report the German pool: %+v", users)
+	}
+
+	// the page names the pool in its table
+	page := panelRequest(h, http.MethodGet, "/s3cr3tpath", auth, "").Body.String()
+	if !strings.Contains(page, `"de":"Germany"`) {
+		t.Fatalf("the panel does not label the German pool: %s", page)
 	}
 }
 
@@ -182,5 +218,8 @@ func TestPanel_RefusesUnservedPool(t *testing.T) {
 	page := panelRequest(h, http.MethodGet, "/s3cr3tpath", "admin:panel-pass", "").Body.String()
 	if strings.Contains(page, `value="`+PoolNonUS+`"`) {
 		t.Fatal("the form must not offer a pool the server does not serve")
+	}
+	if strings.Contains(page, `value="`+PoolDE+`"`) {
+		t.Fatal("the form must not offer the German pool while it is not served")
 	}
 }

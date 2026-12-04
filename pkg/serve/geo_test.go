@@ -55,7 +55,7 @@ func testGeoFilter(t *testing.T) *GeoFilter {
 		fetch:     func(string) ([]byte, error) { return nil, errors.New("offline") },
 		now:       time.Now,
 	}
-	if err := writeRangeCache(path, ranges); err != nil {
+	if err := writeRangeCache(path, CountryUS, ranges); err != nil {
 		t.Fatalf("write cache: %v", err)
 	}
 	return g
@@ -177,7 +177,7 @@ func TestGeoFilter_FetchesThenUsesTheCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cache file: %v", err)
 	}
-	if !strings.HasPrefix(string(data), usRangesCacheHeader) {
+	if !strings.HasPrefix(string(data), rangeCacheHeader(CountryUS)) {
 		t.Fatalf("cache header missing: %q", string(data[:40]))
 	}
 
@@ -199,7 +199,7 @@ func TestGeoFilter_StaleAndForeignCaches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if err := writeRangeCache(cache, ranges); err != nil {
+	if err := writeRangeCache(cache, CountryUS, ranges); err != nil {
 		t.Fatalf("write cache: %v", err)
 	}
 	old := time.Now().Add(-40 * 24 * time.Hour)

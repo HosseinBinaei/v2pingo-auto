@@ -33,6 +33,8 @@ type Options struct {
 	DialTimeout time.Duration // per-attempt timeout for dialing through a node
 	NonUSPool   bool          // serve the second pool (only nodes whose IP is outside the United States)
 	GeoFile     string        // cache file of the US IP ranges the non-US pool is built from
+	DEPool      bool          // serve the third pool (only nodes whose IP is in Germany)
+	DEFile      string        // cache file of the German IP ranges the DE pool is built from
 }
 
 // poolTarget is one live pool of the server plus the rules that decide which
@@ -67,8 +69,9 @@ func newPoolTarget(name string, opts Options) poolTarget {
 //
 // Every account belongs to one pool and each pool is built, rotated and
 // refreshed on its own: the default pool keeps every healthy node, the non-US
-// pool keeps only nodes whose IP is outside the United States. Users of both
-// pools are served at the same time without affecting each other.
+// pool keeps only nodes whose IP is outside the United States and the German
+// pool only nodes whose IP is in Germany. Users of every pool are served at
+// the same time without affecting each other.
 func Run(ctx context.Context, opts Options) error {
 	store, err := LoadUserStore(opts.UsersFile)
 	if err != nil {
@@ -106,6 +109,20 @@ func Run(ctx context.Context, opts Options) error {
 		log.Printf("the non-US pool admits a node only when its measured exit address is outside the United States")
 	} else {
 		log.Printf("the non-US pool is disabled (-nonus-pool=false)")
+	}
+	if opts.DEPool {
+		// The German pool uses the same gate as the non-US one, inverted: a
+		// node joins it only when the address a remote site sees is in
+		// Germany. Its country table is cached in its own file.
+		deGeo := LoadCountryFilter(opts.DEFile, CountryDE)
+		de := newPoolTarget(PoolDE, opts)
+		de.prefilter = deGeo.InsideLiteralFilter
+		de.allowExit = deGeo.AllowInside
+		de.probe = cachedExitProbe(probeExitIP)
+		targets = append(targets, de)
+		log.Printf("the German pool admits a node only when its measured exit address is in Germany")
+	} else {
+		log.Printf("the German pool is disabled (-de-pool=false)")
 	}
 	for _, t := range targets {
 		pools.Add(t.pool.Name, t.pool, t.selector)
@@ -297,7 +314,7 @@ func refreshPool(t poolTarget, path string, top int) {
 	if t.allowExit != nil {
 		candidates, skipped := filterEntries(ranked, scanLimit(top), t.prefilter, warnf)
 		if skipped > 0 {
-			log.Printf("pool %s: %d US IP literal(s) skipped before start", t.pool.Name, skipped)
+			log.Printf("pool %s: %d candidate(s) skipped by the host prefilter before start", t.pool.Name, skipped)
 		}
 		if len(candidates) == 0 {
 			log.Printf("warn: pool %s: no candidate survived the country prefilter — waiting for the next test run", t.pool.Name)

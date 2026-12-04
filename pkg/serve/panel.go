@@ -77,13 +77,18 @@ func randomHex(n int) (string, error) {
 // request under the path requires the admin basic-auth pair. pools lists the
 // pools this server actually serves, so the create form only offers those.
 func newPanelHandler(cfg PanelConfig, store *UserStore, pools []string) http.Handler {
-	return &panelHandler{cfg: cfg, store: store, pools: pools}
+	labels := make(map[string]string, len(pools))
+	for _, p := range pools {
+		labels[p] = poolShortLabel(p)
+	}
+	return &panelHandler{cfg: cfg, store: store, pools: pools, labels: labels}
 }
 
 type panelHandler struct {
-	cfg   PanelConfig
-	store *UserStore
-	pools []string
+	cfg    PanelConfig
+	store  *UserStore
+	pools  []string
+	labels map[string]string // pool name → short label shown in the user table
 }
 
 func (h *panelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +111,7 @@ func (h *panelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case rest == "/" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(panelHTML(h.cfg, h.pools)))
+		_, _ = w.Write([]byte(panelHTML(h.cfg, h.pools, h.labels)))
 	case rest == "/api/users" && r.Method == http.MethodGet:
 		writeJSON(w, h.store.List())
 	case rest == "/api/users" && r.Method == http.MethodPost:
@@ -178,10 +183,14 @@ func writeJSON(w http.ResponseWriter, v any) {
 // panelHTML is the single-page admin UI: user table with live usage, create
 // form (username, password and the pool the account is created for) and
 // per-row delete. Plain HTML+JS, no dependencies.
-func panelHTML(cfg PanelConfig, pools []string) string {
+func panelHTML(cfg PanelConfig, pools []string, labels map[string]string) string {
 	var options strings.Builder
 	for _, p := range pools {
 		options.WriteString(`<option value="` + p + `">` + poolTitle(p) + `</option>`)
+	}
+	labelsJSON, err := json.Marshal(labels)
+	if err != nil {
+		labelsJSON = []byte("{}")
 	}
 	return `<!doctype html>
 <html lang="en">
@@ -208,7 +217,7 @@ func panelHTML(cfg PanelConfig, pools []string) string {
 <body>
 <h1>v2pingo panel <span>· SOCKS5 proxy admin</span></h1>
 <p class="muted">SOCKS5 endpoint for clients: <code>this-server-ip:` + strconv.Itoa(cfg.Port) + `</code> — user/password auth, traffic counts update live.</p>
-<p class="muted">Every account is created into one pool and its credentials connect only to that pool: <b>default</b> serves every healthy node, <b>non-US</b> serves only nodes whose IP is outside the United States. Both pools run side by side.</p>
+<p class="muted">Every account is created into one pool and its credentials connect only to that pool: <b>default</b> serves every healthy node, <b>non-US</b> serves only nodes whose exit IP is outside the United States, <b>Germany</b> only nodes whose exit IP is in Germany. The pools run side by side.</p>
 <table id="t">
   <thead><tr><th>User</th><th>Pool</th><th>Password</th><th>Uploaded</th><th>Downloaded</th><th>Total</th><th>Active</th><th>Created</th><th></th></tr></thead>
   <tbody></tbody>
@@ -225,7 +234,8 @@ const base = location.pathname.replace(/\/+$/, '');
 const fmt = n => n > 1073741824 ? (n/1073741824).toFixed(2)+' GB'
         : n > 1048576 ? (n/1048576).toFixed(1)+' MB'
         : n > 1024 ? (n/1024).toFixed(0)+' KB' : n+' B';
-const poolName = p => p === 'nonus' ? 'non-US' : 'default';
+const poolLabels = ` + string(labelsJSON) + `;
+const poolName = p => poolLabels[p] || p || 'default';
 async function load() {
   const r = await fetch(base + '/api/users');
   if (!r.ok) return;
