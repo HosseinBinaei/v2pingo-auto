@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
@@ -32,6 +33,49 @@ type Node struct {
 	close   func()
 	display string // "<protocol> <host:port>" for logs
 	bad     bool   // failed since the last pool refresh; skipped until then
+	// exit is the address a remote site sees when the traffic goes through
+	// this node, filled at build time for the country pools and in the
+	// background for the default one; nil until measured. It is an atomic so
+	// the panel can read it while a measurement is running.
+	exit atomic.Pointer[netip.Addr]
+}
+
+// setExit records the measured exit address of the node.
+func (n *Node) setExit(addr netip.Addr) {
+	if n == nil || !addr.IsValid() {
+		return
+	}
+	value := addr
+	n.exit.Store(&value)
+}
+
+// exitString is the measured exit address, or "" while it is unknown.
+func (n *Node) exitString() string {
+	if n == nil {
+		return ""
+	}
+	if value := n.exit.Load(); value != nil {
+		return value.String()
+	}
+	return ""
+}
+
+// NodeStatus is one node as the panel shows it.
+type NodeStatus struct {
+	Display string `json:"display"`
+	Exit    string `json:"exit"`
+	Active  bool   `json:"active"`
+	Bad     bool   `json:"bad"`
+}
+
+// PoolStatus is one pool as the panel shows it: how many nodes are live and
+// healthy, which one is active and where each node really exits.
+type PoolStatus struct {
+	Name    string       `json:"name"`
+	Title   string       `json:"title"`
+	Healthy int          `json:"healthy"`
+	Total   int          `json:"total"`
+	Nodes   []NodeStatus `json:"nodes"`
 }
 
 // SelectEntries ranks entries by measured speed descending (the slowest
@@ -327,6 +371,53 @@ func (p *Pool) DialNode(ctx context.Context, idx int, network string, destinatio
 	return node.dialer.DialContext(attemptCtx, network, destination)
 }
 
+// Status snapshots the pool for the panel: every live node with its measured
+// exit address, which one is active and which ones are marked bad.
+func (p *Pool) Status() PoolStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	status := PoolStatus{Name: p.label(), Title: poolTitle(p.label()), Total: len(p.nodes)}
+	status.Nodes = make([]NodeStatus, 0, len(p.nodes))
+	for i, n := range p.nodes {
+		if !n.bad {
+			status.Healthy++
+		}
+		status.Nodes = append(status.Nodes, NodeStatus{
+			Display: n.display,
+			Exit:    n.exitString(),
+			Active:  i == p.active,
+			Bad:     n.bad,
+		})
+	}
+	return status
+}
+
+// FillExits measures the real exit address of every node that does not have
+// one yet, so the panel can show where each node leaves from. It is meant to
+// run in the background after a pool was replaced; the country pools already
+// know their nodes' exits from the gate that admitted them.
+func (p *Pool) FillExits(probe exitProbeFunc) {
+	if probe == nil {
+		return
+	}
+	p.mu.Lock()
+	nodes := make([]*Node, 0, len(p.nodes))
+	for _, n := range p.nodes {
+		if n.exitString() == "" {
+			nodes = append(nodes, n)
+		}
+	}
+	p.mu.Unlock()
+	if len(nodes) == 0 {
+		return
+	}
+	for i, v := range measureExits(nodes, probe) {
+		if v.err == nil {
+			nodes[i].setExit(v.addr)
+		}
+	}
+}
+
 // Stats reports the display string of the active node and how many nodes
 // there are in total.
 func (p *Pool) Stats() (display string, healthy, total int) {
@@ -405,6 +496,7 @@ func collectFilteredNodes(entries []reporter.ResultEntry, top int, build nodeBui
 				rejected++
 				closeNode(n)
 			default:
+				n.setExit(v.addr) // already known: the panel shows it without re-probing
 				kept = append(kept, n)
 				if top > 0 && len(kept) >= top {
 					for _, extra := range candidates[i+1:] {

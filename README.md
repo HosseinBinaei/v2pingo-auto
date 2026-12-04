@@ -629,8 +629,11 @@ rotates to the next one every minute.
   asks which pool the account belongs to, so the credentials an admin hands
   out connect to the chosen pool only. Deleting an account drops its open
   connections immediately, so it is truly revoked; creating one makes it
-  usable instantly. The panel login and its secret path are generated on
-  first start and stored in `panel.json` (mode `0600`).
+  usable instantly. A live status section above the user table shows, for
+  every pool, how many nodes are healthy out of the total, which node is
+  active and the measured exit IP of each node, so the pools can be checked
+  without a shell on the server. The panel login and its secret path are
+  generated on first start and stored in `panel.json` (mode `0600`).
 
 ### Server deployment (Ubuntu, systemd)
 

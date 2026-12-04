@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -18,11 +19,19 @@ func panelRequest(h http.Handler, method, path, basicAuth, body string) *httptes
 	return rec
 }
 
+func testPoolSet(names ...string) *PoolSet {
+	set := NewPoolSet()
+	for _, name := range names {
+		set.Add(name, &Pool{Name: name}, nil)
+	}
+	return set
+}
+
 func newTestPanel(t *testing.T) (http.Handler, *UserStore) {
 	t.Helper()
 	store := testStore("seed", "sp")
 	cfg := PanelConfig{User: "admin", Pass: "panel-pass", Path: "s3cr3tpath", Port: 1080}
-	return newPanelHandler(cfg, store, []string{PoolDefault, PoolNonUS, PoolDE}), store
+	return newPanelHandler(cfg, store, testPoolSet(PoolDefault, PoolNonUS, PoolDE)), store
 }
 
 // Outside the secret path the panel does not exist at all — no hint, just 404.
@@ -201,12 +210,59 @@ func TestPanel_CreatesUserInGermanPool(t *testing.T) {
 	}
 }
 
+// The status section reports every served pool with its node count, which node
+// is active and where each node exits, so the admin can see a pool working
+// without a shell on the server.
+func TestPanel_PoolStatus(t *testing.T) {
+	store := testStore("seed", "sp")
+	set := testPoolSet(PoolDefault)
+	de := &Pool{Name: PoolDE}
+	de.Replace([]*Node{
+		{display: "vless 185.1.2.3:443", close: func() {}},
+		{display: "trojan 5.6.7.8:443", close: func() {}, bad: true},
+	}, 0)
+	de.nodes[0].setExit(netip.MustParseAddr("185.1.2.3"))
+	set.Add(PoolDE, de, nil)
+	cfg := PanelConfig{User: "admin", Pass: "panel-pass", Path: "s3cr3tpath", Port: 1080}
+	h := newPanelHandler(cfg, store, set)
+
+	rec := panelRequest(h, http.MethodGet, "/s3cr3tpath/api/pools", "admin:panel-pass", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pool status = %d, want 200", rec.Code)
+	}
+	var pools []PoolStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &pools); err != nil {
+		t.Fatalf("pool status is not JSON: %v", err)
+	}
+	if len(pools) != 2 || pools[0].Name != PoolDefault || pools[1].Name != PoolDE {
+		t.Fatalf("pools = %+v", pools)
+	}
+	german := pools[1]
+	if german.Healthy != 1 || german.Total != 2 {
+		t.Fatalf("german pool counts = %d/%d, want 1/2", german.Healthy, german.Total)
+	}
+	if german.Title != poolTitle(PoolDE) {
+		t.Fatalf("title = %q", german.Title)
+	}
+	if len(german.Nodes) != 2 || !german.Nodes[0].Active || german.Nodes[0].Exit != "185.1.2.3" || !german.Nodes[1].Bad {
+		t.Fatalf("german nodes = %+v", german.Nodes)
+	}
+
+	// the page carries the status section and its refresh loop
+	page := panelRequest(h, http.MethodGet, "/s3cr3tpath", "admin:panel-pass", "").Body.String()
+	for _, want := range []string{"Pool status", `id="pools"`, "/api/pools", "loadPools"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("panel page is missing %q", want)
+		}
+	}
+}
+
 // A pool this server does not serve is refused at creation time, so the admin
 // never hands out credentials that cannot connect.
 func TestPanel_RefusesUnservedPool(t *testing.T) {
 	store := testStore("seed", "sp")
 	cfg := PanelConfig{User: "admin", Pass: "panel-pass", Path: "s3cr3tpath", Port: 1080}
-	h := newPanelHandler(cfg, store, []string{PoolDefault})
+	h := newPanelHandler(cfg, store, testPoolSet(PoolDefault))
 
 	rec := panelRequest(h, http.MethodPost, "/s3cr3tpath/api/users", "admin:panel-pass", `{"name":"nu","pass":"p","pool":"nonus"}`)
 	if rec.Code != http.StatusBadRequest {

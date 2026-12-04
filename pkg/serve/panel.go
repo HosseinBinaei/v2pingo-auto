@@ -74,20 +74,26 @@ func randomHex(n int) (string, error) {
 
 // newPanelHandler builds the panel HTTP handler. Anything outside the secret
 // path answers a plain 404 with no hint that the panel exists, and every
-// request under the path requires the admin basic-auth pair. pools lists the
-// pools this server actually serves, so the create form only offers those.
-func newPanelHandler(cfg PanelConfig, store *UserStore, pools []string) http.Handler {
-	labels := make(map[string]string, len(pools))
-	for _, p := range pools {
-		labels[p] = poolShortLabel(p)
+// request under the path requires the admin basic-auth pair. pools is the
+// server's live pool set: the create form only offers the pools it holds and
+// the status section reports each one's nodes and exit addresses.
+func newPanelHandler(cfg PanelConfig, store *UserStore, pools *PoolSet) http.Handler {
+	names := []string{PoolDefault}
+	labels := make(map[string]string, 1)
+	if pools != nil {
+		names = pools.Names()
+		for _, p := range names {
+			labels[p] = poolShortLabel(p)
+		}
 	}
-	return &panelHandler{cfg: cfg, store: store, pools: pools, labels: labels}
+	return &panelHandler{cfg: cfg, store: store, pools: pools, names: names, labels: labels}
 }
 
 type panelHandler struct {
 	cfg    PanelConfig
 	store  *UserStore
-	pools  []string
+	pools  *PoolSet
+	names  []string          // pool names this server serves
 	labels map[string]string // pool name → short label shown in the user table
 }
 
@@ -111,9 +117,11 @@ func (h *panelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case rest == "/" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(panelHTML(h.cfg, h.pools, h.labels)))
+		_, _ = w.Write([]byte(panelHTML(h.cfg, h.names, h.labels)))
 	case rest == "/api/users" && r.Method == http.MethodGet:
 		writeJSON(w, h.store.List())
+	case rest == "/api/pools" && r.Method == http.MethodGet:
+		writeJSON(w, h.poolStatuses())
 	case rest == "/api/users" && r.Method == http.MethodPost:
 		var in struct{ Name, Pass, Pool string }
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
@@ -154,12 +162,28 @@ func (h *panelHandler) poolOrDefault(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, available := range h.pools {
+	for _, available := range h.names {
 		if available == pool {
 			return pool, nil
 		}
 	}
 	return "", fmt.Errorf("pool %q is not served by this server", pool)
+}
+
+// poolStatuses snapshots every served pool for the panel's status section.
+func (h *panelHandler) poolStatuses() []PoolStatus {
+	out := make([]PoolStatus, 0, len(h.names))
+	if h.pools == nil {
+		return out
+	}
+	for _, name := range h.names {
+		pool, _, err := h.pools.Lookup(name)
+		if err != nil || pool == nil {
+			continue
+		}
+		out = append(out, pool.Status())
+	}
+	return out
 }
 
 // authorized compares the presented basic-auth pair with the admin pair.
@@ -212,12 +236,23 @@ func panelHTML(cfg PanelConfig, pools []string, labels map[string]string) string
   button.add { border: 1px solid #28a; background: #28a2; color: currentColor; border-radius: 4px; padding: .35rem .9rem; cursor: pointer; }
   .muted { color: #888; }
   code { background: #8882; padding: 0 .3rem; border-radius: 3px; }
+  h2 { font-size: 1rem; margin: 1.4rem 0 .5rem; }
+  .pools { display: grid; gap: .7rem; }
+  .pool { border: 1px solid #8884; border-radius: 6px; padding: .5rem .7rem; }
+  .poolhead { margin-bottom: .35rem; }
+  .pool table th, .pool table td { padding: .18rem .4rem; font-size: 13px; }
+  .pool tr.act td { font-weight: 600; }
+  .pool tr.act td:first-child { color: #28a; }
+  .bad { color: #c33; font-size: 12px; }
 </style>
 </head>
 <body>
 <h1>v2pingo panel <span>· SOCKS5 proxy admin</span></h1>
 <p class="muted">SOCKS5 endpoint for clients: <code>this-server-ip:` + strconv.Itoa(cfg.Port) + `</code> — user/password auth, traffic counts update live.</p>
 <p class="muted">Every account is created into one pool and its credentials connect only to that pool: <b>default</b> serves every healthy node, <b>non-US</b> serves only nodes whose exit IP is outside the United States, <b>Germany</b> only nodes whose exit IP is in Germany. The pools run side by side.</p>
+<h2>Pool status</h2>
+<div id="pools" class="pools"><p class="muted">loading…</p></div>
+<h2>Proxy users</h2>
 <table id="t">
   <thead><tr><th>User</th><th>Pool</th><th>Password</th><th>Uploaded</th><th>Downloaded</th><th>Total</th><th>Active</th><th>Created</th><th></th></tr></thead>
   <tbody></tbody>
@@ -236,6 +271,34 @@ const fmt = n => n > 1073741824 ? (n/1073741824).toFixed(2)+' GB'
         : n > 1024 ? (n/1024).toFixed(0)+' KB' : n+' B';
 const poolLabels = ` + string(labelsJSON) + `;
 const poolName = p => poolLabels[p] || p || 'default';
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function loadPools() {
+  const r = await fetch(base + '/api/pools');
+  if (!r.ok) return;
+  const pools = await r.json();
+  const box = document.getElementById('pools');
+  box.innerHTML = '';
+  for (const p of pools) {
+    const nodes = p.nodes || [];
+    const act = nodes.find(n => n.active);
+    let head = '<div class="poolhead"><b>' + esc(p.title) + '</b>'
+      + ' <span class="muted">· ' + p.healthy + ' / ' + p.total + ' node(s) healthy</span>';
+    head += act
+      ? ' <span class="muted">· active exit <code>' + esc(act.exit || 'measuring…') + '</code></span>'
+      : ' <span class="bad">· no live node yet</span>';
+    head += '</div>';
+    let rows = '';
+    nodes.forEach((n, i) => {
+      rows += '<tr' + (n.active ? ' class="act"' : '') + '><td>' + (i + 1) + '</td>'
+        + '<td><code>' + esc(n.exit || 'measuring…') + '</code></td>'
+        + '<td class="muted">' + esc(n.display) + (n.bad ? ' <span class="bad">bad</span>' : '') + '</td></tr>';
+    });
+    box.innerHTML += '<div class="pool">' + head
+      + '<table><thead><tr><th>#</th><th>Exit IP</th><th>Upstream node</th></tr></thead><tbody>'
+      + (rows || '<tr><td colspan="3" class="muted">no live node yet — waiting for the results file</td></tr>')
+      + '</tbody></table></div>';
+  }
+}
 async function load() {
   const r = await fetch(base + '/api/users');
   if (!r.ok) return;
@@ -271,7 +334,8 @@ document.getElementById('f').onsubmit = async e => {
   load();
 };
 load();
-setInterval(load, 5000);
+loadPools();
+setInterval(() => { load(); loadPools(); }, 5000);
 </script>
 </body>
 </html>`

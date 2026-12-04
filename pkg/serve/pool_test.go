@@ -265,6 +265,30 @@ func TestCollectFilteredNodes_UnverifiedNodeIsDropped(t *testing.T) {
 	}
 }
 
+// The panel's status view reports every node with its measured exit address,
+// which node is active and which are marked bad.
+func TestPool_StatusAndFillExits(t *testing.T) {
+	pool := &Pool{Name: PoolDE, Warn: func(string, ...any) {}}
+	nodes := []*Node{
+		{display: "de-a", dialer: fakeDialer{}, close: func() {}},
+		{display: "de-b", dialer: fakeDialer{}, close: func() {}},
+	}
+	pool.Replace(nodes, 0)
+	f := &fakeExitTable{exits: map[string]string{"de-a": "185.1.2.3", "de-b": "45.10.0.7"}}
+	pool.FillExits(f.probe)
+
+	status := pool.Status()
+	if status.Name != PoolDE || status.Total != 2 || status.Healthy != 2 {
+		t.Fatalf("status = %+v", status)
+	}
+	if status.Nodes[0].Exit != "185.1.2.3" || !status.Nodes[0].Active {
+		t.Fatalf("node 0 = %+v", status.Nodes[0])
+	}
+	if status.Nodes[1].Exit != "45.10.0.7" || status.Nodes[1].Active {
+		t.Fatalf("node 1 = %+v", status.Nodes[1])
+	}
+}
+
 func TestPool_FailoverMarksBadAndSkips(t *testing.T) {
 	pool := quietPool()
 	pool.nodes = []*Node{

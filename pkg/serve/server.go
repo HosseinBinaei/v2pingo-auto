@@ -94,7 +94,11 @@ func Run(ctx context.Context, opts Options) error {
 		opts.Port, panel.Path, panel.User, opts.PanelFile)
 
 	pools := NewPoolSet()
-	targets := []poolTarget{newPoolTarget(PoolDefault, opts)}
+	// The default pool probes its nodes' exit addresses only to show them in
+	// the panel: it does not filter on them.
+	defaultTarget := newPoolTarget(PoolDefault, opts)
+	defaultTarget.probe = cachedExitProbe(probeExitIP)
+	targets := []poolTarget{defaultTarget}
 	if opts.NonUSPool {
 		// The second pool is gated on each node's real exit address: a node
 		// joins it only when the address a remote site sees is outside the
@@ -164,7 +168,7 @@ func Run(ctx context.Context, opts Options) error {
 		_ = listener.Close()
 	}()
 
-	panelHandler := newPanelHandler(panel, store, pools.Names())
+	panelHandler := newPanelHandler(panel, store, pools)
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -334,6 +338,12 @@ func refreshPool(t poolTarget, path string, top int) {
 	}
 	t.pool.Replace(nodes, 5*time.Minute)
 	log.Printf("pool %s refreshed from %s: %d node(s) in rotation", t.pool.Name, filepath.Base(path), len(nodes))
+	// The panel shows every node's real exit address; the country pools know
+	// theirs already, so this only measures the default pool's nodes (cached
+	// for an hour, so a rebuild does not re-probe fresh nodes).
+	if t.probe != nil {
+		go t.pool.FillExits(t.probe)
+	}
 }
 
 // newestResults returns the newest results_*.jsonl file in dir, or "".
